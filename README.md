@@ -87,6 +87,23 @@ RustyClean/
 
 ---
 
+## Installation
+
+### Homebrew Cask (Recommended)
+
+Install the prebuilt Universal Binary (`x86_64` + `arm64`, macOS 13.0+) via the official tap:
+
+```bash
+brew install --cask kzbar/tap/rustyclean
+```
+
+> **Gatekeeper Note (Ad-Hoc Signed Build):** Release builds are currently ad-hoc signed (no paid Apple Developer ID / notarization yet). If macOS Gatekeeper blocks the first launch, clear the quarantine attribute:
+> ```bash
+> xattr -cr /Applications/RustyClean.app
+> ```
+
+---
+
 ## Requirements & Building from Source
 
 ### Prerequisites
