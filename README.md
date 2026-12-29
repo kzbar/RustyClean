@@ -174,23 +174,32 @@ cargo bench -p cleaner-core --bench dedup
 
 ## Screenshots
 
-<!--
-Drop sanitized screenshots into `docs/screenshots/` and uncomment the lines below:
-
-### Space Lens (Treemap & Bubbles)
-![Space Lens](docs/screenshots/space-lens.png)
-
-### Applications (Uninstaller, Leftovers & Updater)
-![Applications](docs/screenshots/applications.png)
-
-### Protection (Offline YARA-X & Persistence Audit)
-![Protection](docs/screenshots/protection.png)
+### Smart Care
+![Smart Care](assets/screenshots/smart-care.png)
 
 ### RustyClean Menu (Menu Bar Telemetry Popover)
-![RustyClean Menu](docs/screenshots/menubar-popover.png)
--->
+<p align="left">
+  <img src="assets/screenshots/menu-bar.png" alt="RustyClean Menu Bar Monitor" width="340" />
+</p>
 
-*Screenshots coming soon — placeholders are ready in `docs/screenshots/`.*
+### My Clutter
+![My Clutter](assets/screenshots/my-clutter.png)
+
+### Audit Log
+![Audit Log](assets/screenshots/audit-log.png)
+
+<!--
+Drop additional sanitized screenshots into `assets/screenshots/` and uncomment below:
+
+### Space Lens (Treemap & Bubbles)
+![Space Lens](assets/screenshots/space-lens.png)
+
+### Applications (Uninstaller, Leftovers & Updater)
+![Applications](assets/screenshots/applications.png)
+
+### Protection (Offline YARA-X & Persistence Audit)
+![Protection](assets/screenshots/protection.png)
+-->
 
 ---
 
