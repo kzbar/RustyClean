@@ -1,0 +1,85 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "MIT OR Apache-2.0"
+authors = ["RustyClean contributors"]
+
+[workspace.dependencies]
+# Internal crates
+cleaner-core = { path = "crates/cleaner-core" }
+cleaner-macos = { path = "crates/cleaner-macos" }
+cleaner-protect = { path = "crates/cleaner-protect" }
+
+# Shared third-party crates (pinned by Cargo.lock)
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+plist = "1"
+object = { version = "0.36", default-features = false, features = ["read_core", "macho"] }
+unicode-normalization = "0.1"
+jiff = { version = "0.2", features = ["serde"] }
+libc = "0.2"
+jwalk = "0.8"
+rayon = "1"
+blake3 = { version = "1", features = ["rayon", "mmap"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
+image_hasher = { version = "3", default-features = false }
+globset = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio-util = { version = "0.7", default-features = false }
+clap = { version = "4", features = ["derive"] }
+bytesize = "2"
+tiny-skia = "0.11"
+tray-icon = "0.21"
+iced = { version = "0.14", features = ["canvas", "tokio", "image", "svg", "advanced"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSError", "NSString", "NSArray", "NSProcessInfo", "NSDictionary", "NSValue", "NSAttributedString", "NSGeometry", "NSData", "NSRange"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSRunningApplication", "NSApplication", "NSResponder", "NSSound", "NSAppearance", "NSAttributedString", "NSBitmapImageRep", "NSButton", "NSButtonCell", "NSColor", "NSControl", "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageCell", "NSImageRep", "NSImageView", "NSParagraphStyle", "NSPopover", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSStringDrawing", "NSText", "NSView", "NSViewController", "objc2-core-foundation"] }
+objc2-service-management = "0.3"
+yara-x = { version = "1", default-features = false, features = ["inventory"] }
+
+# Test-only
+tempfile = "3"
+proptest = "1"
+criterion = "0.5"
+insta = { version = "1", features = ["json"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+unreachable_pub = "allow"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+dbg_macro = "deny"
+todo = "warn"
+print_stderr = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false

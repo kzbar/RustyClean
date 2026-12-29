@@ -1,0 +1,16 @@
+[package]
+name = "cleaner-monitor"
+description = "RustyClean system telemetry sampling engine (CPU, RAM, Disk I/O, Network, Battery, Thermal)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+cleaner-core.workspace = true
+cleaner-macos.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

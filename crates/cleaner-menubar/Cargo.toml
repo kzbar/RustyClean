@@ -1,0 +1,22 @@
+[package]
+name = "cleaner-menubar"
+description = "RustyClean lightweight LSUIElement menu bar monitor (Phase 7)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustyclean-menubar"
+path = "src/main.rs"
+
+[dependencies]
+cleaner-core.workspace = true
+cleaner-macos.workspace = true
+cleaner-monitor = { path = "../cleaner-monitor" }
+bytesize.workspace = true
+tiny-skia.workspace = true
+
+[lints]
+workspace = true

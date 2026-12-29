@@ -1,0 +1,169 @@
+# Built-in Developer Cleanup rules.
+# All tokens are resolved at runtime via EnvResolver (zero hardcoded architecture paths).
+
+[[rule]]
+id = "dev.xcode.derived_data"
+module = "developer"
+description = "Xcode DerivedData build intermediates"
+roots = ["${HOME}/Library/Developer/Xcode/DerivedData"]
+match = "children"
+risk = "safe"
+action = "trash"
+requires_closed = ["com.apple.dt.Xcode"]
+
+[[rule]]
+id = "dev.xcode.archives"
+module = "developer"
+description = "Xcode Archives (contains dSYMs for crash symbolication)"
+roots = ["${HOME}/Library/Developer/Xcode/Archives"]
+match = "children"
+risk = "review"
+action = "trash"
+requires_closed = ["com.apple.dt.Xcode"]
+
+[[rule]]
+id = "dev.xcode.device_support"
+module = "developer"
+description = "Xcode iOS DeviceSupport symbols"
+roots = ["${HOME}/Library/Developer/Xcode/iOS DeviceSupport"]
+match = "children"
+risk = "review"
+action = "trash"
+requires_closed = ["com.apple.dt.Xcode"]
+
+[[rule]]
+id = "dev.xcode.simulator_caches"
+module = "developer"
+description = "Xcode CoreSimulator caches"
+roots = ["${HOME}/Library/Developer/CoreSimulator/Caches"]
+match = "children"
+risk = "safe"
+action = "trash"
+requires_closed = ["com.apple.iphonesimulator"]
+
+[[rule]]
+id = "dev.homebrew.cache"
+module = "developer"
+description = "Homebrew downloaded bottles and archives"
+roots = ["${BREW_CACHE}"]
+match = "children"
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "dev.cargo.registry_cache"
+module = "developer"
+description = "Cargo downloaded crate archives (.crate)"
+roots = ["${CARGO_HOME}/registry/cache"]
+match = "children"
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "dev.cargo.registry_src"
+module = "developer"
+description = "Cargo unpacked crate sources"
+roots = ["${CARGO_HOME}/registry/src"]
+match = "children"
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "dev.cargo.git_checkouts"
+module = "developer"
+description = "Cargo git dependency checkouts"
+roots = ["${CARGO_HOME}/git/checkouts"]
+match = "children"
+risk = "review"
+action = "trash"
+
+[[rule]]
+id = "dev.cargo.target_dirs"
+module = "developer"
+description = "Stale Rust project target/ directories (CACHEDIR.TAG + Cargo.toml, ≥ 14d)"
+roots = [
+    "${HOME}/Development",
+    "${HOME}/Projects",
+    "${HOME}/Code",
+    "${HOME}/src",
+]
+match = "cachedir_tag"
+sibling_file = "Cargo.toml"
+min_age_days = 14
+max_depth = 5
+risk = "review"
+action = "trash"
+
+[[rule]]
+id = "dev.npm.cache"
+module = "developer"
+description = "npm content-addressable cache (_cacache)"
+roots = ["${NPM_CACHE}/_cacache"]
+match = "children"
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "dev.pnpm.store"
+module = "developer"
+description = "pnpm content-addressable store"
+roots = ["${PNPM_STORE}"]
+match = "children"
+risk = "review"
+action = "trash"
+
+[[rule]]
+id = "dev.yarn.cache"
+module = "developer"
+description = "Yarn package cache"
+roots = ["${HOME}/Library/Caches/Yarn"]
+match = "children"
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "dev.pub.cache"
+module = "developer"
+description = "Flutter / Dart pub cache"
+roots = ["${PUB_CACHE}"]
+match = "children"
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "dev.cocoapods.cache"
+module = "developer"
+description = "CocoaPods cache"
+roots = ["${HOME}/Library/Caches/CocoaPods"]
+match = "children"
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "dev.gradle.caches"
+module = "developer"
+description = "Gradle build and dependency caches"
+roots = ["${GRADLE_HOME}/caches"]
+match = "children"
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "dev.go.mod_cache"
+module = "developer"
+description = "Go module download cache"
+roots = ["${GO_MOD_CACHE}"]
+match = "children"
+risk = "review"
+action = "trash"
+
+[[rule]]
+id = "dev.docker.raw"
+module = "developer"
+description = "Docker Desktop disk image (report-only; run `docker system prune` to compact)"
+roots = ["${HOME}/Library/Containers/com.docker.docker/Data/vms/0/data"]
+match = "glob"
+globs = ["Docker.raw"]
+risk = "review"
+action = "trash"
+report_only = true

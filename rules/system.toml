@@ -1,0 +1,59 @@
+# Built-in System Cleanup rules.
+# All tokens are resolved at runtime via EnvResolver (zero hardcoded architecture paths).
+
+[[rule]]
+id = "sys.user_caches"
+module = "system"
+description = "User application caches"
+roots = ["${HOME}/Library/Caches"]
+match = "children"
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "sys.system_caches"
+module = "system"
+description = "System-wide caches (may require admin privileges)"
+roots = ["/Library/Caches"]
+match = "children"
+risk = "review"
+action = "trash"
+
+[[rule]]
+id = "sys.user_logs"
+module = "system"
+description = "User application logs older than 7 days"
+roots = ["${HOME}/Library/Logs"]
+match = "children"
+min_age_days = 7
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "sys.system_logs"
+module = "system"
+description = "System logs older than 7 days"
+roots = ["/Library/Logs"]
+match = "children"
+min_age_days = 7
+risk = "review"
+action = "trash"
+
+[[rule]]
+id = "sys.trash"
+module = "system"
+description = "Items currently in your user Trash"
+roots = ["${HOME}/.Trash"]
+match = "children"
+risk = "review"
+action = "delete"
+
+[[rule]]
+id = "sys.mail_downloads"
+module = "system"
+description = "Apple Mail cached attachment downloads"
+roots = ["${HOME}/Library/Containers/com.apple.mail/Data/Library/Mail Downloads"]
+match = "children"
+risk = "safe"
+action = "trash"
+requires_closed = ["com.apple.mail"]

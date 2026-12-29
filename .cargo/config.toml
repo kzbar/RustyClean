@@ -1,0 +1,13 @@
+[env]
+# Minimum supported macOS: 13.0 Ventura (SMAppService / BTM). Applies to rustc + linker.
+MACOSX_DEPLOYMENT_TARGET = "13.0"
+
+[target.x86_64-apple-darwin]
+# Portable Intel baseline; hot paths (blake3 etc.) use runtime AVX2/AVX-512 dispatch.
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "target-cpu=apple-m1"]
+
+[alias]
+xtask = "run --quiet --package xtask --"

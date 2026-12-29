@@ -1,0 +1,27 @@
+[package]
+name = "cleaner-gui"
+description = "RustyClean native macOS desktop GUI (Iced, Phase 2+)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustyclean-gui"
+path = "src/main.rs"
+
+[dependencies]
+cleaner-core.workspace = true
+cleaner-macos.workspace = true
+cleaner-monitor = { path = "../cleaner-monitor" }
+cleaner-protect = { path = "../cleaner-protect" }
+iced.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+bytesize.workspace = true
+
+[lints]
+workspace = true

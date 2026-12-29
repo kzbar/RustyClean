@@ -1,0 +1,6 @@
+[toolchain]
+# Stable toolchain (verified on 1.99.0; supports edition 2024 + resolver 3).
+channel = "stable"
+targets = ["x86_64-apple-darwin", "aarch64-apple-darwin"]
+components = ["rustfmt", "clippy"]
+profile = "minimal"

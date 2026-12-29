@@ -1,0 +1,25 @@
+[package]
+name = "cleaner-protect"
+description = "RustyClean optional local threat scanner interface (persistence audit, YARA-X, clamd)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+cleaner-core.workspace = true
+yara-x.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jiff.workspace = true
+libc.workspace = true
+rayon.workspace = true
+tokio-util.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

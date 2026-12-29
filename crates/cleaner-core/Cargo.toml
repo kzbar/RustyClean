@@ -1,0 +1,46 @@
+[package]
+name = "cleaner-core"
+description = "RustyClean domain logic: models, safety guard, plans, audit log, environment resolution."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+plist.workspace = true
+object.workspace = true
+unicode-normalization.workspace = true
+jiff.workspace = true
+jwalk.workspace = true
+rayon.workspace = true
+blake3.workspace = true
+image.workspace = true
+image_hasher.workspace = true
+globset.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true
+criterion.workspace = true
+insta.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+cleaner-macos.workspace = true
+
+[[bench]]
+name = "walk"
+harness = false
+
+[[bench]]
+name = "dedup"
+harness = false
+
+[lints]
+workspace = true

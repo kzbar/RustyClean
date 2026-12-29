@@ -1,0 +1,30 @@
+[package]
+name = "cleaner-cli"
+description = "RustyClean command-line interface (`rustyclean`)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustyclean"
+path = "src/main.rs"
+
+[dependencies]
+cleaner-core.workspace = true
+cleaner-macos.workspace = true
+cleaner-monitor = { path = "../cleaner-monitor" }
+cleaner-protect.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+bytesize.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
