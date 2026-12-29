@@ -1,0 +1,54 @@
+name: Update Homebrew Tap
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  update-cask:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Extract version and SHA-256
+        id: meta
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          VERSION="${TAG#v}"
+          SHA_URL="https://github.com/kzbar/RustyClean/releases/download/${TAG}/RustyClean-${VERSION}-macos-universal.zip.sha256"
+          SHA256="$(curl -fsSL "$SHA_URL" | awk '{print $1}')"
+          if [ -z "$SHA256" ]; then
+            echo "Failed to fetch SHA-256 from $SHA_URL" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout homebrew-tap
+        uses: actions/checkout@v4
+        with:
+          repository: kzbar/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          ref: main
+
+      - name: Update Casks/rustyclean.rb
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHA256: ${{ steps.meta.outputs.sha256 }}
+        run: |
+          sed -i "s/^  version \".*\"/  version \"${VERSION}\"/" Casks/rustyclean.rb
+          sed -i "s/^  sha256 \".*\"/  sha256 \"${SHA256}\"/" Casks/rustyclean.rb
+
+      - name: Commit and push changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet Casks/rustyclean.rb; then
+            echo "Cask is already up to date."
+            exit 0
+          fi
+          git add Casks/rustyclean.rb
+          git commit -m "Update rustyclean cask to v${{ steps.meta.outputs.version }}"
+          git push origin main
