@@ -4,6 +4,7 @@
 [[rule]]
 id = "dev.xcode.derived_data"
 module = "developer"
+os = ["macos"]
 description = "Xcode DerivedData build intermediates"
 roots = ["${HOME}/Library/Developer/Xcode/DerivedData"]
 match = "children"
@@ -14,6 +15,7 @@ requires_closed = ["com.apple.dt.Xcode"]
 [[rule]]
 id = "dev.xcode.archives"
 module = "developer"
+os = ["macos"]
 description = "Xcode Archives (contains dSYMs for crash symbolication)"
 roots = ["${HOME}/Library/Developer/Xcode/Archives"]
 match = "children"
@@ -24,6 +26,7 @@ requires_closed = ["com.apple.dt.Xcode"]
 [[rule]]
 id = "dev.xcode.device_support"
 module = "developer"
+os = ["macos"]
 description = "Xcode iOS DeviceSupport symbols"
 roots = ["${HOME}/Library/Developer/Xcode/iOS DeviceSupport"]
 match = "children"
@@ -34,6 +37,7 @@ requires_closed = ["com.apple.dt.Xcode"]
 [[rule]]
 id = "dev.xcode.simulator_caches"
 module = "developer"
+os = ["macos"]
 description = "Xcode CoreSimulator caches"
 roots = ["${HOME}/Library/Developer/CoreSimulator/Caches"]
 match = "children"
@@ -44,6 +48,7 @@ requires_closed = ["com.apple.iphonesimulator"]
 [[rule]]
 id = "dev.homebrew.cache"
 module = "developer"
+os = ["macos"]
 description = "Homebrew downloaded bottles and archives"
 roots = ["${BREW_CACHE}"]
 match = "children"
@@ -115,6 +120,7 @@ action = "trash"
 [[rule]]
 id = "dev.yarn.cache"
 module = "developer"
+os = ["macos"]
 description = "Yarn package cache"
 roots = ["${HOME}/Library/Caches/Yarn"]
 match = "children"
@@ -133,6 +139,7 @@ action = "trash"
 [[rule]]
 id = "dev.cocoapods.cache"
 module = "developer"
+os = ["macos"]
 description = "CocoaPods cache"
 roots = ["${HOME}/Library/Caches/CocoaPods"]
 match = "children"
@@ -160,6 +167,7 @@ action = "trash"
 [[rule]]
 id = "dev.docker.raw"
 module = "developer"
+os = ["macos"]
 description = "Docker Desktop disk image (report-only; run `docker system prune` to compact)"
 roots = ["${HOME}/Library/Containers/com.docker.docker/Data/vms/0/data"]
 match = "glob"
@@ -167,3 +175,50 @@ globs = ["Docker.raw"]
 risk = "review"
 action = "trash"
 report_only = true
+
+# --- Windows Developer Cache Rules -----------------------------------------------------
+# Note: Cargo, npm (${NPM_CACHE}), pnpm (${PNPM_STORE}), pub, Gradle, and Go module cache
+# rules above are already cross-platform and resolve automatically on Windows via EnvResolver.
+
+[[rule]]
+id = "dev.win.nuget_cache"
+module = "developer"
+os = ["windows"]
+description = "NuGet HTTP v3 and global package caches"
+roots = [
+    "${LOCALAPPDATA}/NuGet/v3-cache",
+    "${USERPROFILE}/.nuget/packages",
+]
+match = "children"
+risk = "review"
+action = "trash"
+
+[[rule]]
+id = "dev.win.pip_cache"
+module = "developer"
+os = ["windows"]
+description = "Python pip wheel and HTTP cache"
+roots = ["${LOCALAPPDATA}/pip/Cache"]
+match = "children"
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "dev.win.yarn_cache"
+module = "developer"
+os = ["windows"]
+description = "Yarn package cache"
+roots = ["${LOCALAPPDATA}/Yarn/Cache"]
+match = "children"
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "dev.win.npm_cache_roaming"
+module = "developer"
+os = ["windows"]
+description = "Legacy npm Roaming cache (_cacache)"
+roots = ["${APPDATA}/npm-cache/_cacache"]
+match = "children"
+risk = "safe"
+action = "trash"

@@ -4,6 +4,7 @@
 [[rule]]
 id = "sys.user_caches"
 module = "system"
+os = ["macos"]
 description = "User application caches"
 roots = ["${HOME}/Library/Caches"]
 match = "children"
@@ -13,6 +14,7 @@ action = "trash"
 [[rule]]
 id = "sys.system_caches"
 module = "system"
+os = ["macos"]
 description = "System-wide caches (may require admin privileges)"
 roots = ["/Library/Caches"]
 match = "children"
@@ -22,6 +24,7 @@ action = "trash"
 [[rule]]
 id = "sys.user_logs"
 module = "system"
+os = ["macos"]
 description = "User application logs older than 7 days"
 roots = ["${HOME}/Library/Logs"]
 match = "children"
@@ -32,6 +35,7 @@ action = "trash"
 [[rule]]
 id = "sys.system_logs"
 module = "system"
+os = ["macos"]
 description = "System logs older than 7 days"
 roots = ["/Library/Logs"]
 match = "children"
@@ -42,6 +46,7 @@ action = "trash"
 [[rule]]
 id = "sys.trash"
 module = "system"
+os = ["macos"]
 description = "Items currently in your user Trash"
 roots = ["${HOME}/.Trash"]
 match = "children"
@@ -51,9 +56,76 @@ action = "delete"
 [[rule]]
 id = "sys.mail_downloads"
 module = "system"
+os = ["macos"]
 description = "Apple Mail cached attachment downloads"
 roots = ["${HOME}/Library/Containers/com.apple.mail/Data/Library/Mail Downloads"]
 match = "children"
 risk = "safe"
 action = "trash"
 requires_closed = ["com.apple.mail"]
+
+# --- Windows System & Browser Cache Rules ----------------------------------------------
+
+[[rule]]
+id = "sys.win.user_temp"
+module = "system"
+os = ["windows"]
+description = "Windows user temporary files (%TEMP% / %LOCALAPPDATA%\\Temp, older than 1 day)"
+roots = ["${TEMP}", "${LOCALAPPDATA}/Temp"]
+match = "children"
+min_age_days = 1
+risk = "safe"
+action = "trash"
+
+[[rule]]
+id = "sys.win.chrome_cache"
+module = "system"
+os = ["windows"]
+description = "Google Chrome browser caches"
+roots = [
+    "${LOCALAPPDATA}/Google/Chrome/User Data/Default/Cache",
+    "${LOCALAPPDATA}/Google/Chrome/User Data/Default/Code Cache",
+]
+match = "children"
+risk = "safe"
+action = "trash"
+requires_closed = ["chrome.exe"]
+
+[[rule]]
+id = "sys.win.edge_cache"
+module = "system"
+os = ["windows"]
+description = "Microsoft Edge browser caches"
+roots = [
+    "${LOCALAPPDATA}/Microsoft/Edge/User Data/Default/Cache",
+    "${LOCALAPPDATA}/Microsoft/Edge/User Data/Default/Code Cache",
+]
+match = "children"
+risk = "safe"
+action = "trash"
+requires_closed = ["msedge.exe"]
+
+[[rule]]
+id = "sys.win.brave_cache"
+module = "system"
+os = ["windows"]
+description = "Brave browser caches"
+roots = [
+    "${LOCALAPPDATA}/BraveSoftware/Brave-Browser/User Data/Default/Cache",
+    "${LOCALAPPDATA}/BraveSoftware/Brave-Browser/User Data/Default/Code Cache",
+]
+match = "children"
+risk = "safe"
+action = "trash"
+requires_closed = ["brave.exe"]
+
+[[rule]]
+id = "sys.win.firefox_cache"
+module = "system"
+os = ["windows"]
+description = "Mozilla Firefox local profile caches (bookmarks and passwords in Roaming are untouched)"
+roots = ["${LOCALAPPDATA}/Mozilla/Firefox/Profiles"]
+match = "children"
+risk = "safe"
+action = "trash"
+requires_closed = ["firefox.exe"]
