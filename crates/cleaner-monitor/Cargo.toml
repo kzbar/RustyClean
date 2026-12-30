@@ -9,8 +9,13 @@ license.workspace = true
 
 [dependencies]
 cleaner-core.workspace = true
-cleaner-macos.workspace = true
 serde.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cleaner-macos.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+cleaner-windows.workspace = true
 
 [lints]
 workspace = true

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use cleaner_core::env::{CAPTURED_ENV_VARS, HostInfo};
 use objc2_foundation::NSProcessInfo;
 
-use crate::arch::HostArch;
+use crate::arch::detect_host_arch;
 
 /// Returns `true` when macOS Low Power Mode is enabled (`NSProcessInfo.isLowPowerModeEnabled`).
 pub fn is_low_power_mode_enabled() -> bool {
@@ -79,7 +79,7 @@ pub fn host_info() -> io::Result<HostInfo> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or(pw_home);
-    let arch = HostArch::detect()?;
+    let arch = detect_host_arch()?;
     let env: BTreeMap<String, String> = CAPTURED_ENV_VARS
         .iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_string(), v)))

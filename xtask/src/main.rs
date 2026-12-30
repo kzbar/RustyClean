@@ -12,13 +12,21 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+#[cfg(target_os = "macos")]
 use std::fs;
+#[cfg(all(unix, target_os = "macos"))]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+#[cfg(target_os = "macos")]
+use std::process::Command;
+use std::process::ExitCode;
 
+#[cfg(target_os = "macos")]
 const TARGET_X86_64: &str = "x86_64-apple-darwin";
+#[cfg(target_os = "macos")]
 const TARGET_AARCH64: &str = "aarch64-apple-darwin";
+#[cfg(target_os = "macos")]
 const DEV_CERT_NAME: &str = "RustyClean Local Dev";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +45,7 @@ impl BuildProfile {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn apply_args(self, cmd: &mut Command) {
         match self {
             BuildProfile::Debug => {}
@@ -50,6 +59,7 @@ impl BuildProfile {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn host_target() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         TARGET_AARCH64
@@ -58,6 +68,7 @@ fn host_target() -> &'static str {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn workspace_root() -> Result<PathBuf, String> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest_dir
@@ -66,6 +77,7 @@ fn workspace_root() -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot locate workspace root".to_string())
 }
 
+#[cfg(target_os = "macos")]
 fn run(cmd: &mut Command) -> Result<(), String> {
     let desc = format!("{cmd:?}");
     let status = cmd
@@ -77,6 +89,7 @@ fn run(cmd: &mut Command) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn build_bins(
     bins: &[&str],
     profile: BuildProfile,
@@ -150,11 +163,13 @@ fn build_bins(
     Ok(outputs)
 }
 
+#[cfg(target_os = "macos")]
 fn build_universal(bin: &str, profile: BuildProfile, native_only: bool) -> Result<PathBuf, String> {
     let mut out = build_bins(&[bin], profile, native_only)?;
     Ok(out.remove(0).1)
 }
 
+#[cfg(target_os = "macos")]
 fn app_info_plist() -> &'static str {
     r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -202,6 +217,7 @@ fn app_info_plist() -> &'static str {
 "#
 }
 
+#[cfg(target_os = "macos")]
 fn menubar_info_plist() -> &'static str {
     r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -238,13 +254,16 @@ fn menubar_info_plist() -> &'static str {
 "#
 }
 
+#[cfg(target_os = "macos")]
 fn copy_exec(src: &Path, dst: &Path) -> Result<(), String> {
     fs::copy(src, dst).map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+    #[cfg(unix)]
     fs::set_permissions(dst, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("chmod {}: {e}", dst.display()))?;
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn jit_entitlements_plist() -> &'static str {
     r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -259,6 +278,7 @@ fn jit_entitlements_plist() -> &'static str {
 "#
 }
 
+#[cfg(target_os = "macos")]
 fn codesign_target(
     target: &Path,
     identity: Option<&str>,
@@ -278,6 +298,7 @@ fn codesign_target(
     run(&mut cmd)
 }
 
+#[cfg(target_os = "macos")]
 fn build_bundle(
     profile: BuildProfile,
     native_only: bool,
@@ -373,6 +394,7 @@ fn build_bundle(
     Ok(app_dir)
 }
 
+#[cfg(target_os = "macos")]
 fn signing_check() -> Result<(), String> {
     let output = Command::new("security")
         .args(["find-identity", "-v", "-p", "codesigning"])
@@ -395,6 +417,35 @@ fn signing_check() -> Result<(), String> {
         );
         Err("dev signing identity not configured".to_string())
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_universal(
+    _bin: &str,
+    _profile: BuildProfile,
+    _native_only: bool,
+) -> Result<std::path::PathBuf, String> {
+    Err("`cargo xtask universal` is only supported on macOS (requires `lipo`).".to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_bundle(
+    _profile: BuildProfile,
+    _native_only: bool,
+    _sign_identity: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    Err(
+        "`cargo xtask bundle` assembles a macOS .app bundle and is only supported on macOS."
+            .to_string(),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn signing_check() -> Result<(), String> {
+    Err(
+        "`cargo xtask signing-check` inspects the macOS Keychain and is only supported on macOS."
+            .to_string(),
+    )
 }
 
 fn usage() {

@@ -1,10 +1,20 @@
 //! `rustyclean` CLI: host probe, rule-based scan, safe clean (Trash default), and restore.
 #![forbid(unsafe_code)]
 
+mod platform;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::platform::{
+    FULL_DISK_ACCESS_SETTINGS_URL, FdaProbe, FdaStatus, HostArch, MacApfsProbe, MacAppPlatform,
+    MacCloudProbe, MacImageIoDecoder, MacLaunchController, MacProcessInspector, MacSpotlightProbe,
+    MacTrasher, SafePermanentDeleter, VolumeCapacity, brew_outdated, detect_host_arch, host_info,
+    is_low_power_mode_enabled, live_launchctl_snapshots, memory_pressure, os_version,
+    periodic_available, probe_fda, read_btm_login_items, resolve_lsregister, run_maintenance_task,
+    volume_capacity_for_path,
+};
 use bytesize::ByteSize;
 use clap::{Parser, Subcommand};
 use cleaner_core::apps::leftovers::{
@@ -21,7 +31,7 @@ use cleaner_core::cloud_privacy::privacy::{
 use cleaner_core::clutter::duplicates::{DEFAULT_DUP_MIN_SIZE, DupConfig, find_duplicates};
 use cleaner_core::clutter::large_old::{find_large_old, parse_size_arg};
 use cleaner_core::clutter::photos::{DEFAULT_MAX_HAMMING_DISTANCE, find_similar_photos};
-use cleaner_core::env::{EnvResolver, RealFs};
+use cleaner_core::env::{AppDirs, EnvResolver, RealFs};
 use cleaner_core::executor::{ExecOptions, ProcessInspector, execute_plan, restore_session};
 use cleaner_core::maintenance::startup::{
     LaunchController, default_launch_dirs, discover_launch_items,
@@ -37,13 +47,6 @@ use cleaner_core::scanner::EventSink;
 use cleaner_core::smart_care::{SmartCare, SmartCareConfig};
 use cleaner_core::space_lens::{DEFAULT_TOP_K, SpaceTree};
 use cleaner_core::walker::WalkConfig;
-use cleaner_macos::{
-    FULL_DISK_ACCESS_SETTINGS_URL, FdaProbe, FdaStatus, HostArch, MacApfsProbe, MacAppPlatform,
-    MacCloudProbe, MacImageIoDecoder, MacLaunchController, MacProcessInspector, MacSpotlightProbe,
-    MacTrasher, SafePermanentDeleter, VolumeCapacity, brew_outdated, is_low_power_mode_enabled,
-    live_launchctl_snapshots, memory_pressure, periodic_available, read_btm_login_items,
-    resolve_lsregister, run_maintenance_task,
-};
 use cleaner_protect::audit::{CodeSignSummary, run_persistence_audit};
 use cleaner_protect::quarantine::{list_quarantined, restore_quarantine_session};
 use cleaner_protect::yara_scan::{YaraScanConfig, scan_yara};
@@ -429,19 +432,19 @@ struct ProbeReport {
 }
 
 fn user_rules_dir(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/RustyClean/rules.d")
+    AppDirs::for_home(home).rules_dir
 }
 
 fn audit_log_dir(home: &Path, guard: &SafetyGuard) -> PathBuf {
     if let Some(jail) = guard.jail() {
         jail.join("rustyclean-audit")
     } else {
-        home.join("Library/Logs/RustyClean")
+        AppDirs::for_home(home).audit_dir
     }
 }
 
 fn build_context() -> Result<(cleaner_core::env::HostInfo, SafetyGuard, RuleRegistry), String> {
-    let host = cleaner_macos::host_info().map_err(|e| format!("host info: {e}"))?;
+    let host = host_info().map_err(|e| format!("host info: {e}"))?;
     let guard = SafetyGuard::builder(&host.home)
         .build()
         .map_err(|e| format!("safety guard: {e}"))?;
@@ -453,14 +456,14 @@ fn build_context() -> Result<(cleaner_core::env::HostInfo, SafetyGuard, RuleRegi
 }
 
 fn cmd_probe(json: bool) -> Result<(), String> {
-    let host = cleaner_macos::host_info().map_err(|e| format!("host info: {e}"))?;
-    let arch = HostArch::detect().map_err(|e| format!("arch: {e}"))?;
-    let os_version = cleaner_macos::sysctl::string("kern.osproductversion").unwrap_or_default();
-    let fda = FdaProbe::run(&host.home);
+    let host = host_info().map_err(|e| format!("host info: {e}"))?;
+    let arch = detect_host_arch().map_err(|e| format!("arch: {e}"))?;
+    let os_ver = os_version();
+    let fda = probe_fda(&host.home);
     let tokens = EnvResolver::new(&host, &RealFs).tokens().clone();
     let report = ProbeReport {
         version: env!("CARGO_PKG_VERSION"),
-        os_version,
+        os_version: os_ver,
         arch,
         host,
         full_disk_access: fda,
@@ -558,9 +561,9 @@ struct SpaceLensReport {
 }
 
 fn cmd_space_lens(path: Option<PathBuf>, top_k: usize, json: bool) -> Result<(), String> {
-    let host = cleaner_macos::host_info().map_err(|e| format!("host info: {e}"))?;
+    let host = host_info().map_err(|e| format!("host info: {e}"))?;
     let target = path.unwrap_or(host.home);
-    let volume = VolumeCapacity::for_path(&target).ok();
+    let volume = volume_capacity_for_path(&target).ok();
     let tree = SpaceTree::scan(
         &target,
         top_k,
@@ -614,7 +617,7 @@ fn cmd_space_lens(path: Option<PathBuf>, top_k: usize, json: bool) -> Result<(),
 }
 
 fn cmd_apps(action: AppsCommand) -> Result<(), String> {
-    let host = cleaner_macos::host_info().map_err(|e| format!("host info: {e}"))?;
+    let host = host_info().map_err(|e| format!("host info: {e}"))?;
     let roots = default_app_roots(&host.home);
     let running = MacProcessInspector.running_bundle_ids();
 
@@ -734,7 +737,7 @@ fn cmd_apps(action: AppsCommand) -> Result<(), String> {
 }
 
 fn cmd_clutter(action: ClutterCommand) -> Result<(), String> {
-    let host = cleaner_macos::host_info().map_err(|e| format!("host info: {e}"))?;
+    let host = host_info().map_err(|e| format!("host info: {e}"))?;
     let cancel = CancellationToken::new();
 
     match action {
@@ -928,7 +931,7 @@ struct StartupListReport {
 }
 
 fn cmd_startup(action: StartupCommand) -> Result<(), String> {
-    let host = cleaner_macos::host_info().map_err(|e| format!("host info: {e}"))?;
+    let host = host_info().map_err(|e| format!("host info: {e}"))?;
     let dirs = default_launch_dirs(&host.home);
     let (gui_live, sys_live) = live_launchctl_snapshots(host.uid);
     let items = discover_launch_items(&dirs, &gui_live, &sys_live, |p| {

@@ -2,12 +2,13 @@
 
 use std::fmt;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::fs_meta;
 
 /// How dangerous an action on a candidate is. Drives default pre-selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -99,17 +100,15 @@ impl Fingerprint {
     pub fn capture(path: &Path) -> io::Result<Self> {
         let m = std::fs::symlink_metadata(path)?;
         Ok(Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.size(),
-            mtime_ns: m
-                .mtime()
+            dev: fs_meta::dev(&m),
+            ino: fs_meta::ino(&m),
+            size: fs_meta::size(&m),
+            mtime_ns: fs_meta::mtime(&m)
                 .saturating_mul(1_000_000_000)
-                .saturating_add(m.mtime_nsec()),
-            ctime_ns: m
-                .ctime()
+                .saturating_add(fs_meta::mtime_nsec(&m)),
+            ctime_ns: fs_meta::ctime(&m)
                 .saturating_mul(1_000_000_000)
-                .saturating_add(m.ctime_nsec()),
+                .saturating_add(fs_meta::ctime_nsec(&m)),
             is_dir: m.file_type().is_dir(),
         })
     }
@@ -143,8 +142,8 @@ impl Sizes {
     pub fn of(path: &Path) -> io::Result<Self> {
         let m = std::fs::symlink_metadata(path)?;
         Ok(Self {
-            logical: m.size(),
-            allocated: m.blocks().saturating_mul(512),
+            logical: fs_meta::size(&m),
+            allocated: fs_meta::allocated_bytes(&m),
         })
     }
 }

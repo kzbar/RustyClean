@@ -5,17 +5,22 @@
 //! scales Mach VM page counts by the runtime `vm_page_size` (4 KiB Intel, 16 KiB ARM).
 #![forbid(unsafe_code)]
 
+mod platform;
+
 use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 
 use cleaner_core::maintenance::MemoryPressure;
-use cleaner_macos::monitor::{
-    BatteryInfo, CoreTicks, RawCpuSample, RawIoCounters, RawVmSample, ThermalState, sample_battery,
-    sample_boot_disk_capacity, sample_cpu_temperature_c, sample_cpu_ticks, sample_io_counters,
-    sample_thermal_state, sample_vm_stats,
+use cleaner_core::platform_types::{
+    BatteryInfo, CoreTicks, RawCpuSample, RawIoCounters, RawVmSample, ThermalState,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::platform::{
+    sample_battery, sample_boot_disk_capacity, sample_cpu_temperature_c, sample_cpu_ticks,
+    sample_io_counters, sample_thermal_state, sample_vm_stats,
+};
 
 /// Ring buffer capacity (120 samples = 4 minutes at 2 s idle polling).
 pub const HISTORY_CAPACITY: usize = 120;

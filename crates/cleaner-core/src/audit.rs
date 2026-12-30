@@ -1,14 +1,14 @@
 //! Append-only JSONL operation audit log (`~/Library/Logs/RustyClean/audit-YYYY-MM.jsonl`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::fs_meta;
 use crate::model::{ActionKind, SessionId};
 
 /// Outcome of one audited operation.
@@ -84,13 +84,10 @@ pub struct AuditLog {
 }
 
 impl AuditLog {
-    /// Opens (creating with mode 0700 if needed) the audit directory.
+    /// Opens (creating with mode 0700 on Unix if needed) the audit directory.
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
+        fs_meta::create_private_dir_all(&dir)?;
         Ok(Self { dir })
     }
 
@@ -114,11 +111,7 @@ impl AuditLog {
             buf.push(b'\n');
         }
         for (path, buf) in by_file {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(&path)?;
+            let mut file = fs_meta::open_private_append(&path)?;
             file.write_all(&buf)?;
             file.sync_data()?;
         }
@@ -266,13 +259,14 @@ mod tests {
         let r = record("2026-12-28T12:00:00Z", &s, "/a");
         log.append(std::slice::from_ref(&r)).unwrap();
         let file = log.file_for(r.ts);
-        let mut f = OpenOptions::new().append(true).open(&file).unwrap();
+        let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
         f.write_all(b"{\"ts\":\"2026-12-28T1").unwrap();
         let (records, malformed) = AuditLog::read_file(&file).unwrap();
         assert_eq!(records, vec![r]);
         assert_eq!(malformed, 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn files_are_private() {
         use std::os::unix::fs::PermissionsExt;

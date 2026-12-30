@@ -7,12 +7,13 @@ pub mod layout;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::model::{ModuleId, Sizes};
+use crate::path::lexical_normalize;
 use crate::scanner::{EventSink, SkipReason};
 use crate::walker::{WalkConfig, build_walker_pool, walk_dir};
 
@@ -510,6 +511,168 @@ impl SpaceTree {
             cancelled: self.cancelled,
             children,
         }
+    }
+
+    /// Finds a still-attached, non-root, non-collapsed node by its filesystem path in
+    /// `O(depth * branching_factor)` time by walking down from root `0`, avoiding any
+    /// full-arena scan.
+    pub fn find_node_by_path(&self, target: &Path) -> Option<u32> {
+        if self.nodes.len() <= 1 {
+            return None;
+        }
+        let norm_root = lexical_normalize(&self.root).ok()?;
+        let norm_target = lexical_normalize(target).ok()?;
+
+        let root_comps: Vec<Component<'_>> = norm_root.components().collect();
+        let target_comps: Vec<Component<'_>> = norm_target.components().collect();
+        if target_comps.len() <= root_comps.len() {
+            return None;
+        }
+
+        let comp_eq = |a: Component<'_>, b: Component<'_>| -> bool {
+            let a_s = a.as_os_str().to_string_lossy();
+            let b_s = b.as_os_str().to_string_lossy();
+            if cfg!(any(target_os = "windows", target_os = "macos")) {
+                a_s.eq_ignore_ascii_case(&b_s)
+            } else {
+                a_s == b_s
+            }
+        };
+
+        for (rc, tc) in root_comps.iter().zip(target_comps.iter()) {
+            if !comp_eq(*rc, *tc) {
+                return None;
+            }
+        }
+
+        let mut cur = 0u32;
+        for comp in &target_comps[root_comps.len()..] {
+            let Component::Normal(seg) = comp else {
+                return None;
+            };
+            let seg_str = seg.to_string_lossy();
+
+            let mut found = None;
+            let mut child = self.nodes[cur as usize].first_child;
+            while child != NONE_IDX {
+                let node = self.nodes[child as usize];
+                if node.kind != NodeKind::Collapsed {
+                    let name = self.name_of(child);
+                    let matches = if cfg!(any(target_os = "windows", target_os = "macos")) {
+                        name == seg_str.as_ref() || name.eq_ignore_ascii_case(seg_str.as_ref())
+                    } else {
+                        name == seg_str.as_ref()
+                    };
+                    if matches {
+                        found = Some(child);
+                        break;
+                    }
+                }
+                child = node.next_sibling;
+            }
+            cur = found?;
+        }
+
+        if cur == 0 {
+            return None;
+        }
+        let node = self.nodes[cur as usize];
+        if node.parent == NONE_IDX || node.kind == NodeKind::Collapsed {
+            return None;
+        }
+        Some(cur)
+    }
+
+    /// Prunes every node matching `removed_paths` from the in-memory arena tree and
+    /// subtracts its `logical`, `allocated`, `reclaimable`, and `files` totals from all
+    /// ancestor directories up to the root. Increments `generation` if any node was pruned.
+    ///
+    /// Returns the number of top-level nodes pruned.
+    pub fn prune_paths(&mut self, removed_paths: &[PathBuf]) -> usize {
+        if removed_paths.is_empty() || self.nodes.len() <= 1 {
+            return 0;
+        }
+
+        // Resolve each removed path top-down from root in O(depth * branching_factor)
+        // rather than scanning the entire arena (which may hold hundreds of thousands of nodes).
+        let mut matched: HashSet<u32> = HashSet::new();
+        for path in removed_paths {
+            if let Some(id) = self.find_node_by_path(path) {
+                matched.insert(id);
+            }
+        }
+        if matched.is_empty() {
+            return 0;
+        }
+
+        // Keep only topmost matches so pruning both a folder and its child never double-subtracts.
+        let topmost: Vec<u32> = matched
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let mut cur = self.nodes[id as usize].parent;
+                while cur != NONE_IDX {
+                    if matched.contains(&cur) {
+                        return false;
+                    }
+                    cur = self.nodes[cur as usize].parent;
+                }
+                true
+            })
+            .collect();
+
+        let mut pruned = 0usize;
+        for id in topmost {
+            let node = self.nodes[id as usize];
+            let parent = node.parent;
+            if parent == NONE_IDX {
+                continue;
+            }
+
+            // Unlink `id` from `parent`'s child linked list.
+            let mut prev = NONE_IDX;
+            let mut cur = self.nodes[parent as usize].first_child;
+            while cur != NONE_IDX {
+                let next = self.nodes[cur as usize].next_sibling;
+                if cur == id {
+                    if prev == NONE_IDX {
+                        self.nodes[parent as usize].first_child = next;
+                    } else {
+                        self.nodes[prev as usize].next_sibling = next;
+                    }
+                    break;
+                }
+                prev = cur;
+                cur = next;
+            }
+
+            // Detach pruned node and clear its totals.
+            let n = &mut self.nodes[id as usize];
+            n.parent = NONE_IDX;
+            n.next_sibling = NONE_IDX;
+            n.first_child = NONE_IDX;
+            n.logical = 0;
+            n.allocated = 0;
+            n.reclaimable = 0;
+            n.files = 0;
+
+            // Propagate size & file-count reductions up to the root.
+            let mut anc = parent;
+            while anc != NONE_IDX {
+                let a = &mut self.nodes[anc as usize];
+                a.logical = a.logical.saturating_sub(node.logical);
+                a.allocated = a.allocated.saturating_sub(node.allocated);
+                a.reclaimable = a.reclaimable.saturating_sub(node.reclaimable);
+                a.files = a.files.saturating_sub(node.files);
+                anc = a.parent;
+            }
+            pruned += 1;
+        }
+
+        if pruned > 0 {
+            self.generation = self.generation.saturating_add(1);
+        }
+        pruned
     }
 }
 

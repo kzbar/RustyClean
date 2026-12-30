@@ -5,13 +5,14 @@ use std::ffi::{CStr, CString, c_void};
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 
-use cleaner_core::maintenance::MemoryPressure;
+pub use cleaner_core::platform_types::{
+    BatteryInfo, CoreTicks, LoginItemStatus, RawCpuSample, RawIoCounters, RawVmSample, ThermalState,
+};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use objc2_foundation::{
     MainThreadMarker, NSDictionary, NSNumber, NSProcessInfo, NSProcessInfoThermalState, NSString,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
-use serde::{Deserialize, Serialize};
 
 use crate::maintenance::memory_pressure;
 use crate::sysctl;
@@ -158,95 +159,6 @@ impl Drop for IoGuard {
         if self.0 != 0 {
             // SAFETY: `self.0` is an owned `io_object_t`.
             let _ = unsafe { IOObjectRelease(self.0) };
-        }
-    }
-}
-
-/// Raw per-core CPU tick counters from `host_processor_info`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CoreTicks {
-    pub user: u64,
-    pub system: u64,
-    pub idle: u64,
-    pub nice: u64,
-}
-
-/// Raw CPU tick snapshot plus P/E core counts on Apple Silicon.
-#[derive(Debug, Clone, Default)]
-pub struct RawCpuSample {
-    pub cores: Vec<CoreTicks>,
-    pub perf_cores: Option<u32>,
-    pub eff_cores: Option<u32>,
-}
-
-/// Raw VM page counters + runtime page size (`hw.pagesize`, never hardcoded 4096).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RawVmSample {
-    pub page_size: u64,
-    pub total_ram: u64,
-    pub free_pages: u64,
-    pub active_pages: u64,
-    pub inactive_pages: u64,
-    pub wired_pages: u64,
-    pub compressed_pages: u64,
-    pub speculative_pages: u64,
-    pub swap_total: u64,
-    pub swap_used: u64,
-    pub pressure: MemoryPressure,
-}
-
-/// Cumulative disk and network byte counters.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RawIoCounters {
-    pub disk_read_bytes: u64,
-    pub disk_write_bytes: u64,
-    pub net_rx_bytes: u64,
-    pub net_tx_bytes: u64,
-}
-
-/// Battery telemetry from IOKit `AppleSmartBattery` (cross-arch ARM + Intel keys).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct BatteryInfo {
-    /// `true` if a battery is present (laptops).
-    pub present: bool,
-    /// Current charge percentage (`0.0..=100.0`).
-    pub charge_percent: f32,
-    /// Battery health percentage (`max_capacity / design_capacity * 100`).
-    pub health_percent: f32,
-    /// Charge cycle count.
-    pub cycle_count: u32,
-    /// Design capacity (mAh).
-    pub design_capacity: u64,
-    /// Current maximum capacity (mAh; probes `AppleRawMaxCapacity` then `MaxCapacity`).
-    pub max_capacity: u64,
-    /// Temperature in Celsius, if reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature_c: Option<f32>,
-    /// `true` if currently charging.
-    pub is_charging: bool,
-    /// `true` if plugged into AC power.
-    pub external_connected: bool,
-}
-
-/// Thermal state from `NSProcessInfo.thermalState`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThermalState {
-    #[default]
-    Nominal,
-    Fair,
-    Serious,
-    Critical,
-}
-
-impl ThermalState {
-    /// Display label.
-    pub fn label(self) -> &'static str {
-        match self {
-            ThermalState::Nominal => "Nominal",
-            ThermalState::Fair => "Fair",
-            ThermalState::Serious => "Serious",
-            ThermalState::Critical => "Critical",
         }
     }
 }
@@ -791,16 +703,6 @@ pub fn sample_cpu_temperature_c() -> Option<f32> {
         }
     }
     None
-}
-
-/// Status of an `SMAppService` login item (macOS 13+).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LoginItemStatus {
-    NotRegistered,
-    Enabled,
-    RequiresApproval,
-    NotFound,
 }
 
 /// Queries `SMAppService.loginItem(identifier:)` status (e.g. `com.rustyclean.menubar`).

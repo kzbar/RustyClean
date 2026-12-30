@@ -14,6 +14,7 @@ authors = ["RustyClean contributors"]
 # Internal crates
 cleaner-core = { path = "crates/cleaner-core" }
 cleaner-macos = { path = "crates/cleaner-macos" }
+cleaner-windows = { path = "crates/cleaner-windows" }
 cleaner-protect = { path = "crates/cleaner-protect" }
 
 # Shared third-party crates (pinned by Cargo.lock)

@@ -10,10 +10,11 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::fs_meta;
 use tokio_util::sync::CancellationToken;
 
 use crate::model::{ActionKind, ModuleId, Sizes};
@@ -387,10 +388,10 @@ pub fn authorize_evict(
         .map_err(|v| v.to_string())
 }
 
-/// Helper to read `st_flags` on macOS for cloud tests/inspection.
+/// Helper to read allocated bytes on disk for cloud tests/inspection.
 pub fn file_allocated_bytes(path: &Path) -> Result<u64, SkipReason> {
     match fs::symlink_metadata(path) {
-        Ok(m) => Ok(m.blocks().saturating_mul(512)),
+        Ok(m) => Ok(fs_meta::allocated_bytes(&m)),
         Err(e) => Err(classify_io_error(path, &e)),
     }
 }

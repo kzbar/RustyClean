@@ -6,12 +6,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::fs_meta;
 use crate::model::{ModuleId, Risk, Sizes};
 use crate::scanner::{EventSink, SkipReason};
 use crate::walker::{WalkConfig, classify_io_error, dir_usage};
@@ -480,8 +480,8 @@ fn push_if_exists(
                 u.sizes
             } else {
                 Sizes {
-                    logical: meta.size(),
-                    allocated: meta.blocks().saturating_mul(512),
+                    logical: fs_meta::size(&meta),
+                    allocated: fs_meta::allocated_bytes(&meta),
                 }
             };
             report.items.push(BrowserPrivacyItem {

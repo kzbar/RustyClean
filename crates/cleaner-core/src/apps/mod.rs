@@ -185,6 +185,9 @@ pub struct AppEntry {
     pub size_allocated: u64,
     /// `true` if currently running.
     pub running: bool,
+    /// Registered interactive uninstaller command (Windows `UninstallString`), if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uninstall_command: Option<String>,
 }
 
 /// Default application directories scanned on macOS.
@@ -310,5 +313,6 @@ fn inspect_app_bundle(
         app_groups: sign.app_groups,
         size_allocated,
         running,
+        uninstall_command: None,
     })
 }

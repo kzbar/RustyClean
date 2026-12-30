@@ -10,9 +10,9 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+pub use cleaner_core::platform_types::{FdaProbe, FdaStatus, ProbeOutcome};
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
-use serde::Serialize;
 
 /// Deep link to System Settings → Privacy & Security → Full Disk Access.
 pub const FULL_DISK_ACCESS_SETTINGS_URL: &str =
@@ -31,41 +31,6 @@ pub fn open_full_disk_access_settings() -> io::Result<()> {
             "NSWorkspace failed to open Full Disk Access settings",
         ))
     }
-}
-
-/// Overall FDA verdict.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FdaStatus {
-    /// At least one FDA-protected file was opened.
-    Granted,
-    /// TCC denied access to an FDA-protected file that exists.
-    Denied,
-    /// No probe target exists (cannot tell).
-    Undetermined,
-}
-
-/// Result of a single probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProbeOutcome {
-    /// Opened successfully.
-    Readable,
-    /// `EPERM` / `EACCES`.
-    Denied,
-    /// File does not exist.
-    Missing,
-    /// Any other error.
-    Error,
-}
-
-/// FDA verdict with the evidence used to reach it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct FdaProbe {
-    /// Verdict.
-    pub status: FdaStatus,
-    /// Per-path outcomes.
-    pub evidence: Vec<(PathBuf, ProbeOutcome)>,
 }
 
 /// FDA-protected probe targets, most reliable first.
@@ -108,21 +73,19 @@ pub fn verdict(outcomes: &[ProbeOutcome]) -> FdaStatus {
     }
 }
 
-impl FdaProbe {
-    /// Probes FDA for the user whose home directory is `home`.
-    pub fn run(home: &Path) -> Self {
-        let evidence: Vec<(PathBuf, ProbeOutcome)> = probe_targets(home)
-            .into_iter()
-            .map(|p| {
-                let outcome = probe_one(&p);
-                (p, outcome)
-            })
-            .collect();
-        let outcomes: Vec<ProbeOutcome> = evidence.iter().map(|(_, o)| *o).collect();
-        Self {
-            status: verdict(&outcomes),
-            evidence,
-        }
+/// Probes FDA for the user whose home directory is `home`.
+pub fn probe_fda(home: &Path) -> FdaProbe {
+    let evidence: Vec<(PathBuf, ProbeOutcome)> = probe_targets(home)
+        .into_iter()
+        .map(|p| {
+            let outcome = probe_one(&p);
+            (p, outcome)
+        })
+        .collect();
+    let outcomes: Vec<ProbeOutcome> = evidence.iter().map(|(_, o)| *o).collect();
+    FdaProbe {
+        status: verdict(&outcomes),
+        evidence,
     }
 }
 
@@ -162,7 +125,7 @@ mod tests {
     #[test]
     fn probing_a_fake_home_never_panics_or_blocks() {
         let dir = tempfile::tempdir().unwrap();
-        let p = FdaProbe::run(dir.path());
+        let p = probe_fda(dir.path());
         assert_eq!(p.evidence.len(), 4);
         // Home-relative probes are missing in an empty fake home.
         assert!(p.evidence[..3].iter().all(|(_, o)| *o == Missing));

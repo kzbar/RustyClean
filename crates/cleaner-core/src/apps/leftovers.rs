@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::{AppEntry, AppPlatform};
+use crate::fs_meta;
 use crate::model::{Confidence, ModuleId, Sizes};
 use crate::scanner::EventSink;
 use crate::walker::{WalkConfig, dir_usage};
@@ -400,7 +400,7 @@ pub fn find_orphans(
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            let age_secs = now_secs.saturating_sub(meta.mtime()).max(0) as u64;
+            let age_secs = now_secs.saturating_sub(fs_meta::mtime(&meta)).max(0) as u64;
             let age_days = age_secs / 86_400;
             if age_days < min_age_days {
                 continue;
@@ -488,8 +488,8 @@ fn path_sizes(
             dir_usage(path, module, walk_cfg, None, sink, cancel).sizes
         }
         Ok(m) => Sizes {
-            logical: m.size(),
-            allocated: m.blocks().saturating_mul(512),
+            logical: fs_meta::size(&m),
+            allocated: fs_meta::allocated_bytes(&m),
         },
         Err(_) => Sizes::default(),
     }

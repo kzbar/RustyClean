@@ -15,22 +15,23 @@ pub mod yara_scan;
 
 use std::path::{Path, PathBuf};
 
-/// Default directory for user-supplied `.yar` / `.yara` rules:
-/// `~/Library/Application Support/RustyClean/yara.d`.
+use cleaner_core::env::AppDirs;
+
+/// Default directory for user-supplied `.yar` / `.yara` rules.
 pub fn default_yara_rules_dir(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/RustyClean/yara.d")
+    AppDirs::for_home(home).yara_rules_dir
 }
 
-/// Default `0700` quarantine directory:
-/// `~/Library/Application Support/RustyClean/quarantine`.
+/// Default `0700` quarantine directory.
 pub fn default_quarantine_dir(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/RustyClean/quarantine")
+    AppDirs::for_home(home).quarantine_dir
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use cleaner_core::audit::AuditLog;
@@ -229,6 +230,7 @@ rule Custom_Marker {
         assert!(!target.exists());
         assert_eq!(sess.items.len(), 1);
         assert!(sess.items[0].quarantined_path.exists());
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&q_dir).unwrap().permissions().mode() & 0o777,
             0o700

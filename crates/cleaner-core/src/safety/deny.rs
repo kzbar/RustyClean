@@ -3,7 +3,9 @@
 use std::path::Path;
 
 use crate::model::ActionKind;
-use crate::path::{PathError, PathKey, fold_component};
+#[cfg(not(target_os = "windows"))]
+use crate::path::fold_component;
+use crate::path::{PathError, PathKey};
 
 /// Which actions a deny entry blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,9 +75,11 @@ pub struct DenyEntry {
 #[derive(Debug, Clone, Copy)]
 enum Kind {
     Subtree,
+    #[cfg(not(target_os = "windows"))]
     SubtreeExcept(&'static [&'static str]),
     Exact,
     ExactChildren,
+    #[cfg(not(target_os = "windows"))]
     Suffix,
 }
 
@@ -96,13 +100,18 @@ const fn spec(pattern: &'static str, kind: Kind, reason: &'static str) -> Spec {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 const OS: &str = "macOS system location (SIP / sealed system volume)";
+#[cfg(target_os = "windows")]
+const OS: &str = "Windows system location";
 const ROOT: &str = "top-level container; only its contents may be acted upon";
 const SECRETS: &str = "credentials / keychains";
+#[cfg(not(target_os = "windows"))]
 const DATA: &str = "user library data that must never be bulk-removed";
 const SELF: &str = "RustyClean's own data";
 
 /// `~` is replaced with the user's home directory.
+#[cfg(not(target_os = "windows"))]
 const BUILTIN: &[Spec] = &[
     // --- OS / SIP ---------------------------------------------------------------------
     spec("/System", Kind::Subtree, OS),
@@ -203,8 +212,42 @@ const BUILTIN: &[Spec] = &[
     spec(".keychain-db", Kind::Suffix, SECRETS),
 ];
 
+/// Built-in Windows protected locations (`~` is expanded to `home`, `{SYS}` to system drive).
+#[cfg(target_os = "windows")]
+const BUILTIN: &[Spec] = &[
+    // --- OS / System ------------------------------------------------------------------
+    spec(r"{SYS}\Windows", Kind::Subtree, OS),
+    spec(r"{SYS}\Program Files", Kind::Subtree, OS),
+    spec(r"{SYS}\Program Files (x86)", Kind::Subtree, OS),
+    spec(r"{SYS}\ProgramData", Kind::Exact, ROOT),
+    spec(r"{SYS}\System Volume Information", Kind::Subtree, OS),
+    spec(r"{SYS}\$Recycle.Bin", Kind::Exact, ROOT),
+    spec(r"{SYS}\Recovery", Kind::Subtree, OS),
+    spec(r"{SYS}\Boot", Kind::Subtree, OS),
+    // --- Top-level containers ---------------------------------------------------------
+    spec(r"{SYS}\", Kind::Exact, ROOT),
+    spec(r"{SYS}\Users", Kind::Exact, ROOT),
+    spec(
+        r"{SYS}\Users",
+        Kind::ExactChildren,
+        "a user's home directory",
+    ),
+    spec("~", Kind::Exact, ROOT),
+    spec("~", Kind::ExactChildren, ROOT),
+    spec(r"~\AppData", Kind::Exact, ROOT),
+    spec(r"~\AppData", Kind::ExactChildren, ROOT),
+    // --- User secrets -----------------------------------------------------------------
+    spec(r"~\.ssh", Kind::Subtree, SECRETS),
+    spec(r"~\.gnupg", Kind::Subtree, SECRETS),
+    // --- RustyClean itself ------------------------------------------------------------
+    spec(r"~\AppData\Local\RustyClean", Kind::Subtree, SELF),
+    spec(r"~\AppData\Roaming\RustyClean", Kind::Subtree, SELF),
+];
+
 /// Homebrew internals that are managed exclusively through `brew` commands.
+#[cfg(not(target_os = "windows"))]
 const BREW_PREFIXES: &[&str] = &["/usr/local", "/opt/homebrew"];
+#[cfg(not(target_os = "windows"))]
 const BREW_INTERNALS: &[&str] = &[
     "bin",
     "sbin",
@@ -231,29 +274,48 @@ impl DenyList {
     /// The built-in deny-list with `~` expanded to `home`.
     pub fn builtin(home: &Path) -> Result<Self, PathError> {
         let home_key = PathKey::new(home)?;
+        #[cfg(target_os = "windows")]
+        let sys_drive = std::env::var("SystemDrive")
+            .ok()
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "C:".to_string());
+
         let key_of = |pattern: &str| -> Result<PathKey, PathError> {
             if pattern == "~" {
                 Ok(home_key.clone())
-            } else if let Some(rest) = pattern.strip_prefix("~/") {
+            } else if let Some(rest) = pattern
+                .strip_prefix("~/")
+                .or_else(|| pattern.strip_prefix(r"~\"))
+            {
                 PathKey::new(&home.join(rest))
             } else {
-                PathKey::new(Path::new(pattern))
+                #[cfg(target_os = "windows")]
+                {
+                    let expanded = pattern.replace("{SYS}", &sys_drive);
+                    PathKey::new(Path::new(&expanded))
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    PathKey::new(Path::new(pattern))
+                }
             }
         };
 
-        let mut entries = Vec::with_capacity(BUILTIN.len() + BREW_INTERNALS.len() * 2);
+        let mut entries = Vec::with_capacity(BUILTIN.len());
         for spec in BUILTIN {
             let rule = match spec.kind {
                 Kind::Subtree => DenyRule::Subtree {
                     root: key_of(spec.pattern)?,
                     except: Vec::new(),
                 },
+                #[cfg(not(target_os = "windows"))]
                 Kind::SubtreeExcept(except) => DenyRule::Subtree {
                     root: key_of(spec.pattern)?,
                     except: except.iter().map(|e| key_of(e)).collect::<Result<_, _>>()?,
                 },
                 Kind::Exact => DenyRule::Exact(key_of(spec.pattern)?),
                 Kind::ExactChildren => DenyRule::ExactChildrenOf(key_of(spec.pattern)?),
+                #[cfg(not(target_os = "windows"))]
                 Kind::Suffix => DenyRule::ComponentSuffix(fold_component(spec.pattern)),
             };
             entries.push(DenyEntry {
@@ -263,6 +325,7 @@ impl DenyList {
                 builtin: true,
             });
         }
+        #[cfg(not(target_os = "windows"))]
         for prefix in BREW_PREFIXES {
             for internal in BREW_INTERNALS {
                 entries.push(DenyEntry {

@@ -472,7 +472,7 @@ pub fn discover_browser_extensions(home: &Path) -> (Vec<BrowserExtensionEntry>, 
     // Safari TCC check (graceful skip).
     let safari_ext = home.join("Library/Safari/Extensions");
     if let Err(e) = fs::read_dir(&safari_ext)
-        && matches!(e.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES))
+        && e.kind() == std::io::ErrorKind::PermissionDenied
     {
         tcc_skipped += 1;
     }

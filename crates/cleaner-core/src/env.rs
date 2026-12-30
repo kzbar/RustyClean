@@ -80,6 +80,10 @@ pub const CAPTURED_ENV_VARS: &[&str] = &[
     "PUB_CACHE",
     "GRADLE_USER_HOME",
     "GOMODCACHE",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "TEMP",
 ];
 
 /// Tokens understood by [`EnvResolver::expand`].
@@ -88,6 +92,10 @@ pub const KNOWN_TOKENS: &[&str] = &[
     "UID",
     "USER",
     "TMPDIR",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "TEMP",
     "BREW_PREFIX",
     "BREW_CACHE",
     "CARGO_HOME",
@@ -99,6 +107,91 @@ pub const KNOWN_TOKENS: &[&str] = &[
     "GRADLE_HOME",
     "GO_MOD_CACHE",
 ];
+
+/// OS-appropriate application data, configuration, log, and security directories for RustyClean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppDirs {
+    /// Custom user TOML rule packs (`rules.d`).
+    pub rules_dir: PathBuf,
+    /// Append-only JSONL audit logs directory.
+    pub audit_dir: PathBuf,
+    /// GUI settings file (`settings.json`).
+    pub settings_path: PathBuf,
+    /// Quarantined suspicious files directory.
+    pub quarantine_dir: PathBuf,
+    /// Custom user YARA rules directory (`yara.d`).
+    pub yara_rules_dir: PathBuf,
+}
+
+impl AppDirs {
+    /// Resolves RustyClean's standard directories from [`HostInfo`].
+    ///
+    /// * macOS / Unix: `~/Library/Application Support/RustyClean/...` and `~/Library/Logs/RustyClean`.
+    /// * Windows: `%APPDATA%\RustyClean` (config/rules) and `%LOCALAPPDATA%\RustyClean` (logs/quarantine).
+    pub fn for_host(host: &HostInfo) -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            let local = host
+                .env
+                .get("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| host.home.join("AppData").join("Local"));
+            let roaming = host
+                .env
+                .get("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| host.home.join("AppData").join("Roaming"));
+            Self::from_windows_roots(&local, &roaming)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self::from_macos_home(&host.home)
+        }
+    }
+
+    /// Resolves RustyClean's standard directories from a home directory alone (using default
+    /// `AppData\Local` / `AppData\Roaming` on Windows when env vars are not supplied).
+    pub fn for_home(home: &Path) -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::from_windows_roots(
+                &home.join("AppData").join("Local"),
+                &home.join("AppData").join("Roaming"),
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self::from_macos_home(home)
+        }
+    }
+
+    /// Resolves macOS-convention directories under `home`.
+    pub fn from_macos_home(home: &Path) -> Self {
+        let app_support = home.join("Library/Application Support/RustyClean");
+        Self {
+            rules_dir: app_support.join("rules.d"),
+            audit_dir: home.join("Library/Logs/RustyClean"),
+            settings_path: app_support.join("settings.json"),
+            quarantine_dir: app_support.join("quarantine"),
+            yara_rules_dir: app_support.join("yara.d"),
+        }
+    }
+
+    /// Resolves Windows-convention directories under `%LOCALAPPDATA%` and `%APPDATA%`.
+    pub fn from_windows_roots(local_app_data: &Path, roaming_app_data: &Path) -> Self {
+        let local = local_app_data.join("RustyClean");
+        let roaming = roaming_app_data.join("RustyClean");
+        Self {
+            rules_dir: roaming.join("rules.d"),
+            audit_dir: local.join("Logs"),
+            settings_path: roaming.join("settings.json"),
+            quarantine_dir: local.join("quarantine"),
+            yara_rules_dir: roaming.join("yara.d"),
+        }
+    }
+}
 
 /// Template expansion errors.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -130,51 +223,98 @@ impl EnvResolver {
         let home = host.home.to_string_lossy().into_owned();
         let env = |k: &str| host.env.get(k).filter(|v| !v.is_empty()).cloned();
 
+        let tmpdir = host
+            .tmpdir
+            .to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .to_string();
+
         tokens.insert("HOME", home.clone());
         tokens.insert("UID", host.uid.to_string());
         tokens.insert("USER", host.user.clone());
-        tokens.insert(
-            "TMPDIR",
-            host.tmpdir
-                .to_string_lossy()
-                .trim_end_matches('/')
-                .to_string(),
-        );
-        if let Some(prefix) = detect_brew_prefix(host, probe) {
-            tokens.insert("BREW_PREFIX", prefix.to_string_lossy().into_owned());
+        tokens.insert("TMPDIR", tmpdir.clone());
+
+        #[cfg(target_os = "windows")]
+        {
+            let _ = probe;
+            let userprofile = env("USERPROFILE").unwrap_or_else(|| home.clone());
+            let local_app_data =
+                env("LOCALAPPDATA").unwrap_or_else(|| format!(r"{userprofile}\AppData\Local"));
+            let app_data =
+                env("APPDATA").unwrap_or_else(|| format!(r"{userprofile}\AppData\Roaming"));
+            let temp = env("TEMP")
+                .map(|t| t.trim_end_matches(['/', '\\']).to_string())
+                .unwrap_or(tmpdir);
+
+            tokens.insert("USERPROFILE", userprofile);
+            tokens.insert("LOCALAPPDATA", local_app_data.clone());
+            tokens.insert("APPDATA", app_data.clone());
+            tokens.insert("TEMP", temp);
+            tokens.insert(
+                "CARGO_HOME",
+                env("CARGO_HOME").unwrap_or_else(|| format!(r"{home}\.cargo")),
+            );
+            tokens.insert(
+                "RUSTUP_HOME",
+                env("RUSTUP_HOME").unwrap_or_else(|| format!(r"{home}\.rustup")),
+            );
+            tokens.insert(
+                "NPM_CACHE",
+                env("npm_config_cache").unwrap_or_else(|| format!(r"{local_app_data}\npm-cache")),
+            );
+            tokens.insert("PNPM_STORE", format!(r"{local_app_data}\pnpm\store"));
+            tokens.insert(
+                "PUB_CACHE",
+                env("PUB_CACHE").unwrap_or_else(|| format!(r"{local_app_data}\Pub\Cache")),
+            );
+            tokens.insert(
+                "GRADLE_HOME",
+                env("GRADLE_USER_HOME").unwrap_or_else(|| format!(r"{home}\.gradle")),
+            );
+            tokens.insert(
+                "GO_MOD_CACHE",
+                env("GOMODCACHE").unwrap_or_else(|| format!(r"{home}\go\pkg\mod")),
+            );
         }
-        tokens.insert(
-            "BREW_CACHE",
-            env("HOMEBREW_CACHE").unwrap_or_else(|| format!("{home}/Library/Caches/Homebrew")),
-        );
-        tokens.insert(
-            "CARGO_HOME",
-            env("CARGO_HOME").unwrap_or_else(|| format!("{home}/.cargo")),
-        );
-        tokens.insert(
-            "RUSTUP_HOME",
-            env("RUSTUP_HOME").unwrap_or_else(|| format!("{home}/.rustup")),
-        );
-        if let Some(dev) = detect_xcode_developer_dir(host, probe) {
-            tokens.insert("XCODE_DEVELOPER_DIR", dev.to_string_lossy().into_owned());
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(prefix) = detect_brew_prefix(host, probe) {
+                tokens.insert("BREW_PREFIX", prefix.to_string_lossy().into_owned());
+            }
+            tokens.insert(
+                "BREW_CACHE",
+                env("HOMEBREW_CACHE").unwrap_or_else(|| format!("{home}/Library/Caches/Homebrew")),
+            );
+            tokens.insert(
+                "CARGO_HOME",
+                env("CARGO_HOME").unwrap_or_else(|| format!("{home}/.cargo")),
+            );
+            tokens.insert(
+                "RUSTUP_HOME",
+                env("RUSTUP_HOME").unwrap_or_else(|| format!("{home}/.rustup")),
+            );
+            if let Some(dev) = detect_xcode_developer_dir(host, probe) {
+                tokens.insert("XCODE_DEVELOPER_DIR", dev.to_string_lossy().into_owned());
+            }
+            tokens.insert(
+                "NPM_CACHE",
+                env("npm_config_cache").unwrap_or_else(|| format!("{home}/.npm")),
+            );
+            tokens.insert("PNPM_STORE", format!("{home}/Library/pnpm/store"));
+            tokens.insert(
+                "PUB_CACHE",
+                env("PUB_CACHE").unwrap_or_else(|| format!("{home}/.pub-cache")),
+            );
+            tokens.insert(
+                "GRADLE_HOME",
+                env("GRADLE_USER_HOME").unwrap_or_else(|| format!("{home}/.gradle")),
+            );
+            tokens.insert(
+                "GO_MOD_CACHE",
+                env("GOMODCACHE").unwrap_or_else(|| format!("{home}/go/pkg/mod")),
+            );
         }
-        tokens.insert(
-            "NPM_CACHE",
-            env("npm_config_cache").unwrap_or_else(|| format!("{home}/.npm")),
-        );
-        tokens.insert("PNPM_STORE", format!("{home}/Library/pnpm/store"));
-        tokens.insert(
-            "PUB_CACHE",
-            env("PUB_CACHE").unwrap_or_else(|| format!("{home}/.pub-cache")),
-        );
-        tokens.insert(
-            "GRADLE_HOME",
-            env("GRADLE_USER_HOME").unwrap_or_else(|| format!("{home}/.gradle")),
-        );
-        tokens.insert(
-            "GO_MOD_CACHE",
-            env("GOMODCACHE").unwrap_or_else(|| format!("{home}/go/pkg/mod")),
-        );
         Self { tokens }
     }
 
@@ -374,6 +514,46 @@ mod tests {
         assert_eq!(
             r.get("XCODE_DEVELOPER_DIR"),
             Some("/Applications/Xcode-beta.app/Contents/Developer")
+        );
+    }
+
+    #[test]
+    fn app_dirs_conventions_for_macos_and_windows() {
+        let mac = AppDirs::from_macos_home(Path::new("/Users/alice"));
+        assert_eq!(
+            mac.rules_dir,
+            PathBuf::from("/Users/alice/Library/Application Support/RustyClean/rules.d")
+        );
+        assert_eq!(
+            mac.audit_dir,
+            PathBuf::from("/Users/alice/Library/Logs/RustyClean")
+        );
+        assert_eq!(
+            mac.settings_path,
+            PathBuf::from("/Users/alice/Library/Application Support/RustyClean/settings.json")
+        );
+
+        let win = AppDirs::from_windows_roots(
+            Path::new(r"C:\Users\alice\AppData\Local"),
+            Path::new(r"C:\Users\alice\AppData\Roaming"),
+        );
+        assert_eq!(
+            win.rules_dir,
+            PathBuf::from(r"C:\Users\alice\AppData\Roaming")
+                .join("RustyClean")
+                .join("rules.d")
+        );
+        assert_eq!(
+            win.audit_dir,
+            PathBuf::from(r"C:\Users\alice\AppData\Local")
+                .join("RustyClean")
+                .join("Logs")
+        );
+        assert_eq!(
+            win.quarantine_dir,
+            PathBuf::from(r"C:\Users\alice\AppData\Local")
+                .join("RustyClean")
+                .join("quarantine")
         );
     }
 }

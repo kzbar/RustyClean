@@ -27,15 +27,18 @@ pub mod sound;
 pub mod sysctl;
 pub mod trash;
 
-pub use apfs::{MacApfsProbe, VolumeCapacity, reveal_in_finder};
+pub use apfs::{MacApfsProbe, VolumeCapacity, reveal_in_finder, volume_capacity_for_path};
 pub use apps::{
-    MacAppPlatform, brew_outdated, brew_upgrade, fetch_sparkle_feed, open_external_url,
+    MacAppPlatform, brew_outdated, brew_upgrade, brew_upgrade_streaming, fetch_sparkle_feed,
+    open_external_url,
 };
-pub use arch::HostArch;
+pub use arch::{HostArch, detect_host_arch};
 pub use cloud::MacCloudProbe;
 pub use delete::SafePermanentDeleter;
 pub use fast_walk::{MacFastWalker, walk_dir_fast};
-pub use fda::{FULL_DISK_ACCESS_SETTINGS_URL, FdaProbe, FdaStatus, open_full_disk_access_settings};
+pub use fda::{
+    FULL_DISK_ACCESS_SETTINGS_URL, FdaProbe, FdaStatus, open_full_disk_access_settings, probe_fda,
+};
 pub use host::{host_info, is_low_power_mode_enabled};
 pub use maintenance::{
     MacLaunchController, OsascriptRunner, live_launchctl_snapshots, memory_pressure,

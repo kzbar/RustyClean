@@ -870,6 +870,7 @@ dependencies = [
  "cleaner-macos",
  "cleaner-monitor",
  "cleaner-protect",
+ "cleaner-windows",
  "serde",
  "serde_json",
  "tempfile",
@@ -911,8 +912,8 @@ dependencies = [
  "bytesize",
  "cleaner-core",
  "cleaner-macos",
- "cleaner-monitor",
  "cleaner-protect",
+ "cleaner-windows",
  "iced",
  "serde",
  "serde_json",
@@ -954,6 +955,7 @@ version = "0.1.0"
 dependencies = [
  "cleaner-core",
  "cleaner-macos",
+ "cleaner-windows",
  "serde",
 ]
 
@@ -963,7 +965,6 @@ version = "0.1.0"
 dependencies = [
  "cleaner-core",
  "jiff",
- "libc",
  "rayon",
  "serde",
  "serde_json",
@@ -971,6 +972,14 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio-util",
  "yara-x",
+]
+
+[[package]]
+name = "cleaner-windows"
+version = "0.1.0"
+dependencies = [
+ "cleaner-core",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

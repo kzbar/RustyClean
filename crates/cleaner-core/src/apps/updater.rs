@@ -49,6 +49,50 @@ impl BrewOutdatedReport {
     }
 }
 
+/// Live lifecycle stage for a package being upgraded (`winget` or `brew`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeStage {
+    /// Waiting in the upgrade queue.
+    Queued,
+    /// Downloading or fetching the installer / bottle.
+    Downloading,
+    /// Running the package installer or pouring the bottle.
+    Installing,
+    /// Verifying post-install state.
+    Verifying,
+    /// Successfully upgraded.
+    Completed,
+    /// Upgrade failed with an error summary.
+    Failed(String),
+}
+
+impl UpgradeStage {
+    /// Short display label for UI badges.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Downloading => "Downloading…",
+            Self::Installing => "Installing…",
+            Self::Verifying => "Verifying…",
+            Self::Completed => "✓ Updated",
+            Self::Failed(_) => "▲ Failed",
+        }
+    }
+}
+
+/// Incremental progress event emitted while upgrading one or more packages.
+#[derive(Debug, Clone)]
+pub enum UpgradeStreamEvent {
+    /// Started upgrading the package with this identifier.
+    Started(String),
+    /// Stage transition for a specific package identifier.
+    Stage(String, UpgradeStage),
+    /// One sanitized output line from `winget` or `brew`.
+    LogLine(String),
+    /// Entire upgrade queue finished (or cancelled).
+    Finished(Result<String, String>),
+}
+
 /// Parses JSON produced by `brew outdated --json=v2`.
 pub fn parse_brew_outdated_json(json: &str) -> Result<BrewOutdatedReport, serde_json::Error> {
     serde_json::from_str(json)

@@ -12,15 +12,16 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use jwalk::{Parallelism, WalkDirGeneric};
 use tokio_util::sync::CancellationToken;
 
+use crate::fs_meta;
 use crate::model::{ModuleId, Sizes};
 use crate::path::{PathKey, lexical_normalize};
+#[cfg(target_os = "macos")]
 use crate::safety::SF_RESTRICTED;
 use crate::scanner::{EventSink, ScanEvent, SkipEntry, SkipReason};
 
@@ -178,25 +179,27 @@ pub struct UsageSummary {
 
 /// Classifies an I/O error on `path` into a non-fatal [`SkipReason`].
 pub fn classify_io_error(path: &Path, err: &io::Error) -> SkipReason {
-    match err.raw_os_error() {
-        Some(1) => {
-            // EPERM on macOS: SIP-protected location vs TCC / Full Disk Access.
-            if is_sip_path(path) {
-                SkipReason::SipProtected
-            } else {
-                SkipReason::TccDenied
-            }
-        }
-        Some(13) => SkipReason::PermissionDenied, // EACCES
-        Some(2) | Some(20) => SkipReason::Vanished, // ENOENT | ENOTDIR
-        _ => match err.kind() {
-            io::ErrorKind::NotFound => SkipReason::Vanished,
-            io::ErrorKind::PermissionDenied => SkipReason::PermissionDenied,
-            _ => SkipReason::Other(err.to_string()),
-        },
+    #[cfg(target_os = "macos")]
+    if err.raw_os_error() == Some(1) {
+        // EPERM on macOS: SIP-protected location vs TCC / Full Disk Access.
+        return if is_sip_path(path) {
+            SkipReason::SipProtected
+        } else {
+            SkipReason::TccDenied
+        };
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+
+    match err.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => SkipReason::Vanished,
+        io::ErrorKind::PermissionDenied => SkipReason::PermissionDenied,
+        _ => SkipReason::Other(err.to_string()),
     }
 }
 
+#[cfg(target_os = "macos")]
 fn is_sip_path(path: &Path) -> bool {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && is_sip_restricted(&meta)
@@ -214,12 +217,6 @@ fn is_sip_path(path: &Path) -> bool {
 fn is_sip_restricted(meta: &std::fs::Metadata) -> bool {
     use std::os::macos::fs::MetadataExt;
     meta.st_flags() & SF_RESTRICTED != 0
-}
-
-#[cfg(not(target_os = "macos"))]
-fn is_sip_restricted(_meta: &std::fs::Metadata) -> bool {
-    let _ = SF_RESTRICTED;
-    false
 }
 
 /// Builds a bounded rayon thread pool dedicated to filesystem walking.
@@ -312,7 +309,7 @@ pub fn walk_dir(
         return out;
     }
 
-    let root_dev = root_meta.dev();
+    let root_dev = fs_meta::dev(&root_meta);
     let visited: Arc<Mutex<HashSet<(u64, u64)>>> = Arc::new(Mutex::new(HashSet::new()));
 
     let pool = match pool {
@@ -374,7 +371,9 @@ pub fn walk_dir(
                                 );
                                 continue;
                             }
-                            if stay_on_fs && meta.dev() != root_dev {
+                            let dev = fs_meta::dev(&meta);
+                            let ino = fs_meta::ino(&meta);
+                            if stay_on_fs && dev != root_dev {
                                 child.read_children_path = None;
                                 skips_inner.lock().unwrap_or_else(|e| e.into_inner()).push(
                                     SkipEntry {
@@ -384,15 +383,17 @@ pub fn walk_dir(
                                 );
                                 continue;
                             }
-                            let mut seen = visited_cb.lock().unwrap_or_else(|e| e.into_inner());
-                            if !seen.insert((meta.dev(), meta.ino())) {
-                                child.read_children_path = None;
-                                skips_inner.lock().unwrap_or_else(|e| e.into_inner()).push(
-                                    SkipEntry {
-                                        path: child_path,
-                                        reason: SkipReason::LoopDetected,
-                                    },
-                                );
+                            if (dev, ino) != (0, 0) {
+                                let mut seen = visited_cb.lock().unwrap_or_else(|e| e.into_inner());
+                                if !seen.insert((dev, ino)) {
+                                    child.read_children_path = None;
+                                    skips_inner.lock().unwrap_or_else(|e| e.into_inner()).push(
+                                        SkipEntry {
+                                            path: child_path,
+                                            reason: SkipReason::LoopDetected,
+                                        },
+                                    );
+                                }
                             }
                         }
                         Err(e) => {
@@ -511,13 +512,13 @@ fn entry_from_meta(path: PathBuf, depth: usize, meta: &std::fs::Metadata) -> Wal
         path,
         depth,
         sizes: Sizes {
-            logical: meta.size(),
-            allocated: meta.blocks().saturating_mul(512),
+            logical: fs_meta::size(meta),
+            allocated: fs_meta::allocated_bytes(meta),
         },
-        dev: meta.dev(),
-        ino: meta.ino(),
-        nlink: meta.nlink(),
-        mtime_secs: meta.mtime(),
+        dev: fs_meta::dev(meta),
+        ino: fs_meta::ino(meta),
+        nlink: fs_meta::nlink(meta),
+        mtime_secs: fs_meta::mtime(meta),
         is_dir: meta.file_type().is_dir(),
         is_symlink: meta.file_type().is_symlink(),
     }
@@ -533,8 +534,6 @@ fn classify_jwalk_error(path: &Path, err: &jwalk::Error) -> SkipReason {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
     use super::*;
 
     #[test]
@@ -564,8 +563,10 @@ mod tests {
         )));
     }
 
+    #[cfg(unix)]
     #[test]
     fn walker_does_not_follow_symlink_loops_or_outside_dirs() {
+        use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("secret.bin"), vec![1u8; 8192]).unwrap();
@@ -600,8 +601,10 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn walker_records_chmod_000_as_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let locked = dir.path().join("locked");
         std::fs::create_dir(&locked).unwrap();

@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::env::EnvResolver;
+use crate::fs_meta;
 use crate::model::{ActionKind, Candidate, Confidence, Fingerprint, ModuleId, Risk, RuleId, Sizes};
 use crate::path::PathKey;
 use crate::plan::RuleRoots;
@@ -86,6 +86,26 @@ pub struct RuleSpec {
     /// Set to `false` in a user override file to disable a built-in rule.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional list of target operating systems (e.g. `["macos"]`, `["windows"]`).
+    /// Empty means cross-platform (matches every OS).
+    #[serde(default)]
+    pub os: Vec<String>,
+}
+
+impl RuleSpec {
+    /// Returns `true` if this rule applies to `target_os` (or is cross-platform when `os` is empty).
+    pub fn matches_os(&self, target_os: &str) -> bool {
+        self.os.is_empty()
+            || self
+                .os
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(target_os))
+    }
+
+    /// Returns `true` if this rule applies to the current host OS (`std::env::consts::OS`).
+    pub fn matches_current_os(&self) -> bool {
+        self.matches_os(std::env::consts::OS)
+    }
 }
 
 /// Deserialization container for a TOML rule pack (`[[rule]]`).
@@ -164,11 +184,21 @@ impl RuleRegistry {
         })
     }
 
-    /// Loads the built-in System and Developer packs, then overlays any `*.toml` files in
-    /// `user_rules_dir` (if the directory exists).
+    /// Loads the built-in System and Developer packs for the current OS, then overlays any
+    /// `*.toml` files in `user_rules_dir` (if the directory exists).
     pub fn load_default(
         resolver: &EnvResolver,
         user_rules_dir: Option<&Path>,
+    ) -> Result<Self, RuleError> {
+        Self::load_default_for_os(resolver, user_rules_dir, std::env::consts::OS)
+    }
+
+    /// Loads the built-in System and Developer packs filtered for `target_os`, then overlays
+    /// any `*.toml` files in `user_rules_dir` (if the directory exists).
+    pub fn load_default_for_os(
+        resolver: &EnvResolver,
+        user_rules_dir: Option<&Path>,
+        target_os: &str,
     ) -> Result<Self, RuleError> {
         let mut specs: BTreeMap<String, RuleSpec> = BTreeMap::new();
         for (name, src) in [
@@ -203,23 +233,36 @@ impl RuleRegistry {
                 }
             }
         }
-        Self::compile(specs.into_values().collect(), resolver)
+        Self::compile_for_os(specs.into_values().collect(), resolver, target_os)
     }
 
-    /// Compiles a list of rule specs against `resolver`. Disabled rules are dropped;
-    /// unresolved tokens (e.g. `${BREW_PREFIX}` when Homebrew is absent) silently omit that
-    /// root rather than failing the whole registry.
+    /// Compiles a list of rule specs against `resolver` for the current OS. Disabled rules
+    /// and rules targeting other operating systems are dropped; unresolved tokens (e.g.
+    /// `${BREW_PREFIX}` when Homebrew is absent) silently omit that root rather than failing
+    /// the whole registry.
     pub fn compile(specs: Vec<RuleSpec>, resolver: &EnvResolver) -> Result<Self, RuleError> {
+        Self::compile_for_os(specs, resolver, std::env::consts::OS)
+    }
+
+    /// Compiles a list of rule specs against `resolver`, keeping only enabled rules matching
+    /// `target_os` (or rules with an empty `os` list).
+    pub fn compile_for_os(
+        specs: Vec<RuleSpec>,
+        resolver: &EnvResolver,
+        target_os: &str,
+    ) -> Result<Self, RuleError> {
         let mut rules = Vec::new();
         let mut roots_index = HashMap::new();
         for spec in specs {
-            if !spec.enabled {
+            if !spec.enabled || !spec.matches_os(target_os) {
                 continue;
             }
+            let mut seen_roots = std::collections::HashSet::new();
             let resolved_roots: Vec<PathBuf> = spec
                 .roots
                 .iter()
                 .filter_map(|tpl| resolver.expand(tpl).ok())
+                .filter(|p| PathKey::new(p).is_ok_and(|k| seen_roots.insert(k)))
                 .collect();
             let globset = if spec.match_mode == MatchMode::Glob {
                 let mut builder = GlobSetBuilder::new();
@@ -529,7 +572,7 @@ fn consider_candidate(
         }
     };
 
-    if min_age_secs > 0 && now_secs.saturating_sub(meta.mtime()) < min_age_secs {
+    if min_age_secs > 0 && now_secs.saturating_sub(fs_meta::mtime(&meta)) < min_age_secs {
         return;
     }
 
@@ -557,8 +600,8 @@ fn consider_candidate(
         usage.sizes
     } else {
         Sizes {
-            logical: meta.size(),
-            allocated: meta.blocks().saturating_mul(512),
+            logical: fs_meta::size(&meta),
+            allocated: fs_meta::allocated_bytes(&meta),
         }
     };
 
@@ -605,19 +648,45 @@ mod tests {
     fn builtin_packs_parse_and_compile_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let resolver = EnvResolver::new(&fake_host(dir.path()), &RealFs);
-        let reg = RuleRegistry::load_default(&resolver, None).unwrap();
-        assert!(reg.rules().iter().any(|r| r.spec.id == "sys.user_caches"));
+        let mac_reg = RuleRegistry::load_default_for_os(&resolver, None, "macos").unwrap();
         assert!(
-            reg.rules()
+            mac_reg
+                .rules()
+                .iter()
+                .any(|r| r.spec.id == "sys.user_caches")
+        );
+        assert!(
+            mac_reg
+                .rules()
                 .iter()
                 .any(|r| r.spec.id == "dev.xcode.derived_data")
         );
-        let docker = reg
+        let docker = mac_reg
             .rules()
             .iter()
             .find(|r| r.spec.id == "dev.docker.raw")
             .unwrap();
         assert!(docker.spec.report_only);
+
+        let win_reg = RuleRegistry::load_default_for_os(&resolver, None, "windows").unwrap();
+        assert!(
+            !win_reg
+                .rules()
+                .iter()
+                .any(|r| r.spec.id == "dev.xcode.derived_data")
+        );
+        assert!(
+            !win_reg
+                .rules()
+                .iter()
+                .any(|r| r.spec.id == "sys.mail_downloads")
+        );
+        assert!(
+            win_reg
+                .rules()
+                .iter()
+                .any(|r| r.spec.id == "dev.cargo.registry_cache")
+        );
     }
 
     #[test]
@@ -659,6 +728,7 @@ mod tests {
             requires_closed: vec![],
             report_only: false,
             enabled: true,
+            os: vec![],
         };
         let reg = RuleRegistry::compile(vec![spec], &resolver).unwrap();
         let guard = SafetyGuard::builder(&home)
@@ -698,7 +768,7 @@ enabled = false
         )
         .unwrap();
         let resolver = EnvResolver::new(&fake_host(dir.path()), &RealFs);
-        let reg = RuleRegistry::load_default(&resolver, Some(&rules_d)).unwrap();
+        let reg = RuleRegistry::load_default_for_os(&resolver, Some(&rules_d), "macos").unwrap();
         assert!(!reg.rules().iter().any(|r| r.spec.id == "sys.user_caches"));
     }
 }

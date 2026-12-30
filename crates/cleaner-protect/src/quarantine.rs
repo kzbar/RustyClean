@@ -2,6 +2,7 @@
 //! and `AuditLog` traceability. Never auto-quarantines without an `ApprovedPlan`.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -51,9 +52,10 @@ pub struct RestoreSummary {
     pub errors: Vec<String>,
 }
 
-/// Ensures `quarantine_dir` exists with strict `0700` permissions.
+/// Ensures `quarantine_dir` exists with strict `0700` permissions (on Unix).
 pub fn ensure_quarantine_dir(quarantine_dir: &Path) -> Result<(), ProtectError> {
     fs::create_dir_all(quarantine_dir)?;
+    #[cfg(unix)]
     fs::set_permissions(quarantine_dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
@@ -71,6 +73,7 @@ pub fn quarantine_approved(
     let session_id = approved.session().0.clone();
     let session_dir = quarantine_dir.join(&session_id);
     fs::create_dir_all(&session_dir)?;
+    #[cfg(unix)]
     fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o700))?;
 
     let mut items = Vec::new();
@@ -90,7 +93,8 @@ pub fn quarantine_approved(
             fs::copy(src, &dest)?;
             fs::remove_file(src)?;
         }
-        // Strip execute bits so a quarantined binary/script cannot accidentally execute.
+        // Strip execute bits on Unix so a quarantined binary/script cannot accidentally execute.
+        #[cfg(unix)]
         if let Ok(meta) = fs::symlink_metadata(&dest)
             && meta.is_file()
         {
@@ -138,6 +142,7 @@ pub fn quarantine_approved(
     let json = serde_json::to_string_pretty(&session)
         .map_err(|e| ProtectError::Safety(format!("serialize manifest: {e}")))?;
     fs::write(&manifest_path, json)?;
+    #[cfg(unix)]
     fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600))?;
 
     Ok(session)

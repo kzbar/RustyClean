@@ -3,32 +3,11 @@
 //! Uses built-in macOS system sounds (zero bundled audio assets) and is a complete no-op
 //! under `#[cfg(test)]` so unit tests stay silent.
 
+pub use cleaner_core::platform_types::SoundEffect;
 #[cfg(not(test))]
 use objc2_app_kit::NSSound;
 #[cfg(not(test))]
 use objc2_foundation::NSString;
-
-/// Semantic UI sound cues backed by built-in macOS system sounds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SoundEffect {
-    /// Subtle crystalline chime when a scan completes (`"Glass"`).
-    ScanComplete,
-    /// Crisp completion cue when a cleanup finishes (`"Hero"`).
-    CleanComplete,
-    /// Low alert cue on error or warning (`"Basso"`).
-    WarningOrError,
-}
-
-impl SoundEffect {
-    /// Built-in macOS system sound name.
-    pub fn macos_name(self) -> &'static str {
-        match self {
-            SoundEffect::ScanComplete => "Glass",
-            SoundEffect::CleanComplete => "Hero",
-            SoundEffect::WarningOrError => "Basso",
-        }
-    }
-}
 
 /// Plays a built-in macOS system sound non-blockingly via `NSSound::soundNamed`.
 ///

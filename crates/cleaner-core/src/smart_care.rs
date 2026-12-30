@@ -366,7 +366,8 @@ mod tests {
         fs::write(derived.join("b.o"), vec![3u8; 4096]).unwrap();
 
         let resolver = EnvResolver::new(&fake_host(&home), &RealFs);
-        let registry = Arc::new(RuleRegistry::load_default(&resolver, None).unwrap());
+        let registry =
+            Arc::new(RuleRegistry::load_default_for_os(&resolver, None, "macos").unwrap());
         let guard = Arc::new(
             SafetyGuard::builder(&home)
                 .jail(&jail_path)

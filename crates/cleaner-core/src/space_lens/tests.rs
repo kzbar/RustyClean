@@ -165,3 +165,31 @@ fn bubble_and_treemap_layouts_hit_test_accurately() {
         );
     }
 }
+
+#[test]
+fn prune_paths_updates_ancestors_and_unlinks_top_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path().join("keep");
+    let drop_dir = dir.path().join("models").join("manifests-v2");
+    fs::create_dir_all(&keep).unwrap();
+    fs::create_dir_all(&drop_dir).unwrap();
+    fs::write(keep.join("a.bin"), vec![1u8; 4096]).unwrap();
+    fs::write(drop_dir.join("m.json"), vec![2u8; 2048]).unwrap();
+
+    let mut tree = SpaceTree::scan(
+        dir.path(),
+        DEFAULT_TOP_K,
+        &NoopApfsProbe,
+        &WalkConfig::default(),
+        &EventSink::noop(),
+        &CancellationToken::new(),
+    );
+    assert_eq!(tree.root_node().logical, 4096 + 2048);
+    assert!(tree.find_node_by_path(&drop_dir).is_some());
+
+    let pruned = tree.prune_paths(&[drop_dir.clone()]);
+    assert_eq!(pruned, 1);
+    assert_eq!(tree.root_node().logical, 4096);
+    assert!(tree.find_node_by_path(&drop_dir).is_none());
+    assert!(tree.find_node_by_path(&keep).is_some());
+}

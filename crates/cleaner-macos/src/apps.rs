@@ -3,11 +3,14 @@
 //! and opt-in Sparkle appcast fetch.
 
 use std::ffi::c_void;
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use cleaner_core::apps::updater::{BrewOutdatedReport, parse_brew_outdated_json};
+use cleaner_core::apps::updater::{
+    BrewOutdatedReport, UpgradeStage, UpgradeStreamEvent, parse_brew_outdated_json,
+};
 use cleaner_core::apps::{AppPlatform, CodeSignInfo};
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSArray, NSDictionary, NSString, NSURL};
@@ -273,6 +276,148 @@ pub fn brew_upgrade(brew_prefix: &Path, names: &[String]) -> io::Result<String> 
     } else {
         Err(io::Error::other(
             String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    }
+}
+
+fn infer_brew_stage(line: &str) -> Option<UpgradeStage> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("summary") || lower.contains("caveats") || lower.contains("🍺") {
+        Some(UpgradeStage::Verifying)
+    } else if lower.contains("pouring")
+        || lower.contains("installing")
+        || lower.contains("==> upgrading")
+    {
+        Some(UpgradeStage::Installing)
+    } else if lower.contains("fetching") || lower.contains("downloading") {
+        Some(UpgradeStage::Downloading)
+    } else {
+        None
+    }
+}
+
+/// Streams live progress and log output while running `brew upgrade <name>` one package
+/// at a time, honoring `cancel` between queued packages.
+pub fn brew_upgrade_streaming<F>(
+    brew_prefix: &Path,
+    names: &[String],
+    cancel: &AtomicBool,
+    mut on_event: F,
+) -> io::Result<String>
+where
+    F: FnMut(UpgradeStreamEvent),
+{
+    if names.is_empty() {
+        return Ok(String::new());
+    }
+    let lock_dir = brew_prefix.join("var/homebrew/locks");
+    if lock_dir.is_dir()
+        && let Ok(mut rd) = std::fs::read_dir(&lock_dir)
+        && rd.next().is_some()
+    {
+        return Err(io::Error::other(
+            "Homebrew lock files detected (another brew process may be running)",
+        ));
+    }
+
+    let brew = brew_prefix.join("bin/brew");
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut cancelled = false;
+
+    for name in names {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+
+        on_event(UpgradeStreamEvent::Started(name.clone()));
+        on_event(UpgradeStreamEvent::Stage(
+            name.clone(),
+            UpgradeStage::Downloading,
+        ));
+        on_event(UpgradeStreamEvent::LogLine(format!(
+            "==> brew upgrade {name}"
+        )));
+
+        let mut child = Command::new(&brew)
+            .arg("upgrade")
+            .arg(name)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let mut last_line = String::new();
+        if let Some(stdout) = child.stdout.take() {
+            let reader = BufReader::new(stdout);
+            for line_res in reader.lines() {
+                let Ok(raw) = line_res else {
+                    break;
+                };
+                let clean = raw.trim();
+                if !clean.is_empty() {
+                    if let Some(stage) = infer_brew_stage(clean) {
+                        on_event(UpgradeStreamEvent::Stage(name.clone(), stage));
+                    }
+                    last_line = clean.to_string();
+                    on_event(UpgradeStreamEvent::LogLine(clean.to_string()));
+                }
+            }
+        }
+
+        let mut stderr_tail = String::new();
+        if let Some(stderr) = child.stderr.take() {
+            let reader = BufReader::new(stderr);
+            for line_res in reader.lines() {
+                let Ok(raw) = line_res else {
+                    break;
+                };
+                let clean = raw.trim();
+                if !clean.is_empty() {
+                    stderr_tail = clean.to_string();
+                    on_event(UpgradeStreamEvent::LogLine(format!("[stderr] {clean}")));
+                }
+            }
+        }
+
+        let status = child.wait()?;
+        if status.success() {
+            succeeded += 1;
+            on_event(UpgradeStreamEvent::Stage(
+                name.clone(),
+                UpgradeStage::Completed,
+            ));
+        } else {
+            failed += 1;
+            let detail = if !stderr_tail.is_empty() {
+                stderr_tail
+            } else if !last_line.is_empty() {
+                last_line
+            } else {
+                format!("exit status {status}")
+            };
+            on_event(UpgradeStreamEvent::Stage(
+                name.clone(),
+                UpgradeStage::Failed(detail),
+            ));
+        }
+    }
+
+    if cancelled {
+        Ok(format!(
+            "Homebrew upgrade queue cancelled ({succeeded} updated, {failed} failed)."
+        ))
+    } else if failed > 0 && succeeded == 0 {
+        Err(io::Error::other(format!(
+            "Homebrew upgrade failed for {failed} package(s) — expand log for details."
+        )))
+    } else if failed > 0 {
+        Ok(format!(
+            "Homebrew upgrade finished: {succeeded} updated, {failed} failed."
+        ))
+    } else {
+        Ok(format!(
+            "Homebrew upgrade complete: {succeeded} package(s) updated."
         ))
     }
 }

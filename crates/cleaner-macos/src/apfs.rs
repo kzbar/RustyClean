@@ -7,13 +7,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
+use cleaner_core::platform_types::VolumeCapacity as CoreVolumeCapacity;
 use cleaner_core::space_lens::{ApfsMeta, ApfsProbe};
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{
     NSArray, NSNumber, NSString, NSURL, NSURLVolumeAvailableCapacityForImportantUsageKey,
     NSURLVolumeAvailableCapacityKey, NSURLVolumeTotalCapacityKey,
 };
-use serde::{Deserialize, Serialize};
+
+pub use cleaner_core::platform_types::VolumeCapacity;
 
 // Verified against macOS SDK <sys/attr.h> and <sys/stat.h>.
 const ATTR_BIT_MAP_COUNT: u16 = 5;
@@ -148,62 +150,45 @@ impl ApfsProbe for MacApfsProbe {
     }
 }
 
-/// Volume capacity, APFS purgeable space, and local Time Machine snapshot summary.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct VolumeCapacity {
-    /// Total volume capacity in bytes.
-    pub total_bytes: u64,
-    /// Immediately available bytes (`NSURLVolumeAvailableCapacityKey`).
-    pub available_bytes: u64,
-    /// Available bytes including purgeable (`NSURLVolumeAvailableCapacityForImportantUsageKey`).
-    pub important_available_bytes: u64,
-    /// Estimated purgeable space (`important_available_bytes - available_bytes`).
-    pub purgeable_bytes: u64,
-    /// Local Time Machine snapshots on this volume (from `tmutil listlocalsnapshots`).
-    pub local_snapshots: Vec<String>,
-}
+/// Queries volume capacity + purgeable space for the volume containing `path`.
+pub fn volume_capacity_for_path(path: &Path) -> io::Result<CoreVolumeCapacity> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path is not valid UTF-8"))?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
+    // SAFETY: Apple Foundation extern NSString constants are immutable static globals.
+    let k_total = unsafe { NSURLVolumeTotalCapacityKey };
+    // SAFETY: Apple Foundation extern NSString constants are immutable static globals.
+    let k_avail = unsafe { NSURLVolumeAvailableCapacityKey };
+    // SAFETY: Apple Foundation extern NSString constants are immutable static globals.
+    let k_important = unsafe { NSURLVolumeAvailableCapacityForImportantUsageKey };
 
-impl VolumeCapacity {
-    /// Queries volume capacity + purgeable space for the volume containing `path`.
-    pub fn for_path(path: &Path) -> io::Result<Self> {
-        let path_str = path.to_str().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "path is not valid UTF-8")
-        })?;
-        let url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
-        // SAFETY: Apple Foundation extern NSString constants are immutable static globals.
-        let k_total = unsafe { NSURLVolumeTotalCapacityKey };
-        // SAFETY: Apple Foundation extern NSString constants are immutable static globals.
-        let k_avail = unsafe { NSURLVolumeAvailableCapacityKey };
-        // SAFETY: Apple Foundation extern NSString constants are immutable static globals.
-        let k_important = unsafe { NSURLVolumeAvailableCapacityForImportantUsageKey };
+    let keys = NSArray::from_slice(&[k_total, k_avail, k_important]);
+    let dict = url
+        .resourceValuesForKeys_error(&keys)
+        .map_err(|e| io::Error::other(e.localizedDescription().to_string()))?;
 
-        let keys = NSArray::from_slice(&[k_total, k_avail, k_important]);
-        let dict = url
-            .resourceValuesForKeys_error(&keys)
-            .map_err(|e| io::Error::other(e.localizedDescription().to_string()))?;
+    let read_u64 = |k: &NSString| -> u64 {
+        dict.objectForKey(k)
+            .and_then(|obj| obj.downcast::<NSNumber>().ok())
+            .map_or(0, |n| n.unsignedLongLongValue())
+    };
 
-        let read_u64 = |k: &NSString| -> u64 {
-            dict.objectForKey(k)
-                .and_then(|obj| obj.downcast::<NSNumber>().ok())
-                .map_or(0, |n| n.unsignedLongLongValue())
-        };
+    let total_bytes = read_u64(k_total);
+    let available_bytes = read_u64(k_avail);
+    // `NSURLVolumeAvailableCapacityForImportantUsageKey` queries `cachedeleted` over XPC;
+    // if unavailable (e.g. restricted sandbox), fall back to `available_bytes`.
+    let important_available_bytes = read_u64(k_important).max(available_bytes);
+    let purgeable_bytes = important_available_bytes.saturating_sub(available_bytes);
+    let local_snapshots = list_local_snapshots(path);
 
-        let total_bytes = read_u64(k_total);
-        let available_bytes = read_u64(k_avail);
-        // `NSURLVolumeAvailableCapacityForImportantUsageKey` queries `cachedeleted` over XPC;
-        // if unavailable (e.g. restricted sandbox), fall back to `available_bytes`.
-        let important_available_bytes = read_u64(k_important).max(available_bytes);
-        let purgeable_bytes = important_available_bytes.saturating_sub(available_bytes);
-        let local_snapshots = list_local_snapshots(path);
-
-        Ok(Self {
-            total_bytes,
-            available_bytes,
-            important_available_bytes,
-            purgeable_bytes,
-            local_snapshots,
-        })
-    }
+    Ok(CoreVolumeCapacity {
+        total_bytes,
+        available_bytes,
+        important_available_bytes,
+        purgeable_bytes,
+        local_snapshots,
+    })
 }
 
 fn list_local_snapshots(path: &Path) -> Vec<String> {
@@ -272,7 +257,7 @@ mod tests {
     #[test]
     fn volume_capacity_reads_root_volume() {
         let dir = tempfile::tempdir().unwrap();
-        let cap = VolumeCapacity::for_path(dir.path()).unwrap();
+        let cap = volume_capacity_for_path(dir.path()).unwrap();
         assert!(cap.total_bytes > 0);
         assert!(cap.available_bytes > 0);
         assert!(cap.important_available_bytes > 0);

@@ -4,6 +4,8 @@
 //! byte-wise different strings may name the same file. All safety comparisons therefore
 //! operate on [`PathKey`]s whose components are NFC-normalized and lower-cased.
 
+#[cfg(windows)]
+use std::path::Prefix;
 use std::path::{Component, Path, PathBuf};
 
 use unicode_normalization::UnicodeNormalization;
@@ -45,6 +47,9 @@ pub fn lexical_normalize(path: &Path) -> Result<PathBuf, PathError> {
         return Err(PathError::NotAbsolute(path.to_path_buf()));
     }
     let mut parts: Vec<&str> = Vec::new();
+    #[cfg(windows)]
+    let mut prefix_root: Option<PathBuf> = None;
+
     for component in path.components() {
         match component {
             Component::RootDir | Component::CurDir => {}
@@ -57,12 +62,64 @@ pub fn lexical_normalize(path: &Path) -> Result<PathBuf, PathError> {
                 Some(name) => parts.push(name),
                 None => return Err(PathError::InvalidEncoding(path.to_path_buf())),
             },
+            #[cfg(not(windows))]
             Component::Prefix(_) => return Err(PathError::NotAbsolute(path.to_path_buf())),
+            #[cfg(windows)]
+            Component::Prefix(prefix) => {
+                prefix_root = Some(normalize_windows_prefix(prefix.kind(), path)?);
+            }
         }
     }
+
+    #[cfg(not(windows))]
     let mut out = PathBuf::from("/");
+    #[cfg(windows)]
+    let mut out = prefix_root.ok_or_else(|| PathError::NotAbsolute(path.to_path_buf()))?;
+
     out.extend(parts);
     Ok(out)
+}
+
+#[cfg(windows)]
+fn normalize_windows_prefix(kind: Prefix<'_>, full_path: &Path) -> Result<PathBuf, PathError> {
+    match kind {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+            let letter = (drive as char).to_ascii_uppercase();
+            Ok(PathBuf::from(format!("{letter}:\\")))
+        }
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            let server = server
+                .to_str()
+                .ok_or_else(|| PathError::InvalidEncoding(full_path.to_path_buf()))?;
+            let share = share
+                .to_str()
+                .ok_or_else(|| PathError::InvalidEncoding(full_path.to_path_buf()))?;
+            Ok(PathBuf::from(format!("\\\\{server}\\{share}\\")))
+        }
+        Prefix::Verbatim(name) => {
+            let name = name
+                .to_str()
+                .ok_or_else(|| PathError::InvalidEncoding(full_path.to_path_buf()))?;
+            Ok(PathBuf::from(format!("\\\\?\\{name}\\")))
+        }
+        Prefix::DeviceNS(name) => {
+            let name = name
+                .to_str()
+                .ok_or_else(|| PathError::InvalidEncoding(full_path.to_path_buf()))?;
+            Ok(PathBuf::from(format!("\\\\.\\{name}\\")))
+        }
+    }
+}
+
+/// Normalizes a Windows-style drive or UNC prefix string (pure helper, testable on any OS).
+#[cfg(any(windows, test))]
+fn fold_windows_prefix_str(prefix: &str) -> String {
+    let trimmed = prefix
+        .strip_prefix(r"\\?\")
+        .or_else(|| prefix.strip_prefix(r"\\.\"))
+        .unwrap_or(prefix)
+        .trim_end_matches(['\\', '/']);
+    fold_component(trimmed)
 }
 
 /// Folds one path component for comparison: NFC → lower-case → NFC.
@@ -88,6 +145,10 @@ impl PathKey {
         let components = path
             .components()
             .filter_map(|c| match c {
+                #[cfg(windows)]
+                Component::Prefix(prefix) => {
+                    prefix.as_os_str().to_str().map(fold_windows_prefix_str)
+                }
                 Component::Normal(name) => name.to_str().map(fold_component),
                 _ => None,
             })
@@ -125,12 +186,14 @@ impl PathKey {
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
     #[test]
     fn normalizes_dots_and_separators() {
         let p = lexical_normalize(Path::new("/a//b/./c/../d/")).unwrap();
         assert_eq!(p, PathBuf::from("/a/b/d"));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn rejects_escape_relative_and_nul() {
         assert!(matches!(
@@ -148,6 +211,7 @@ mod tests {
         assert_eq!(lexical_normalize(Path::new("")), Err(PathError::Empty));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn keys_are_case_and_normalization_insensitive() {
         let composed = PathKey::new(Path::new("/Users/X/Caf\u{e9}")).unwrap();
@@ -155,6 +219,7 @@ mod tests {
         assert_eq!(composed, decomposed);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn prefix_relations() {
         let root = PathKey::new(Path::new("/usr/local")).unwrap();
@@ -164,5 +229,37 @@ mod tests {
         assert!(root.starts_with(&root));
         assert!(!root.is_strictly_under(&root));
         assert!(!sibling.starts_with(&root));
+    }
+
+    #[test]
+    fn windows_prefix_folding_distinguishes_drives_and_unc() {
+        assert_eq!(fold_windows_prefix_str(r"C:\"), "c:");
+        assert_eq!(fold_windows_prefix_str(r"\\?\c:\"), "c:");
+        assert_ne!(
+            fold_windows_prefix_str(r"C:\"),
+            fold_windows_prefix_str(r"D:\")
+        );
+        assert_eq!(
+            fold_windows_prefix_str(r"\\Server\Share\"),
+            fold_windows_prefix_str(r"\\SERVER\share")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lexical_normalize_and_keys() {
+        let p = lexical_normalize(Path::new(r"c:\Users\Alice\.\AppData\..\Local")).unwrap();
+        assert_eq!(p, PathBuf::from(r"C:\Users\Alice\Local"));
+
+        let verbatim = lexical_normalize(Path::new(r"\\?\C:\Users\Alice")).unwrap();
+        assert_eq!(verbatim, PathBuf::from(r"C:\Users\Alice"));
+
+        let c_key = PathKey::new(Path::new(r"C:\foo")).unwrap();
+        let d_key = PathKey::new(Path::new(r"D:\foo")).unwrap();
+        assert_ne!(c_key, d_key);
+
+        let root = PathKey::new(Path::new(r"C:\Users")).unwrap();
+        let child = PathKey::new(Path::new(r"c:\users\alice")).unwrap();
+        assert!(child.is_strictly_under(&root));
     }
 }

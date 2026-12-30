@@ -13,7 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 cleaner-core.workspace = true
-cleaner-macos.workspace = true
 cleaner-monitor = { path = "../cleaner-monitor" }
 cleaner-protect.workspace = true
 serde.workspace = true
@@ -22,6 +21,12 @@ clap.workspace = true
 bytesize.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cleaner-macos.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+cleaner-windows.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
