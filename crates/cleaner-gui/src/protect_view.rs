@@ -13,10 +13,10 @@ use iced::{Alignment, Element, Length};
 use tokio_util::sync::CancellationToken;
 
 use crate::theme::{
-    FONT_MONO, badge_style, card_style, danger_button_style, palette, primary_button_style,
-    secondary_button_style, tab_button_style,
+    FONT_MONO, SCROLL_CONTENT_PAD, badge_style, card_style, danger_button_style, palette,
+    primary_button_style, secondary_button_style, tab_button_style,
 };
-use crate::widgets::{divider, format_compact_path, path_tooltip};
+use crate::widgets::{divider, format_compact_path, looks_like_error, path_tooltip, status_banner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProtectTab {
@@ -103,12 +103,15 @@ impl ProtectState {
         &'a self,
         map_msg: impl Fn(ProtectMsg) -> M + Copy + 'a,
     ) -> Element<'a, M> {
+        let subtitle = if cfg!(target_os = "windows") {
+            "100% offline local YARA-X threat scan, persistence audit, and reversible isolated quarantine."
+        } else {
+            "100% offline local YARA-X threat scan, persistence & code-signing audit, and reversible 0700 quarantine."
+        };
         let header = row![
             column![
                 text("Protection").size(26).color(palette::TEXT_PRIMARY),
-                text("100% offline local YARA-X threat scan, persistence & code-signing audit, and reversible 0700 quarantine.")
-                    .size(13)
-                    .color(palette::TEXT_MUTED),
+                text(subtitle).size(13).color(palette::TEXT_MUTED),
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -137,14 +140,17 @@ impl ProtectState {
         .spacing(8)
         .align_y(Alignment::Center);
 
+        let rules_hint = if cfg!(target_os = "windows") {
+            "Zero cloud uploads or telemetry • Custom rules: %LOCALAPPDATA%\\RustyClean\\yara.d\\"
+        } else {
+            "Zero cloud uploads or telemetry • Custom rules: ~/Library/Application Support/RustyClean/yara.d/"
+        };
         let offline_badge = container(
             row![
                 container(text("OFFLINE ONLY").size(11))
                     .padding([2, 8])
                     .style(badge_style(palette::RISK_SAFE)),
-                text("Zero cloud uploads or telemetry • Custom rules: ~/Library/Application Support/RustyClean/yara.d/")
-                    .size(12)
-                    .color(palette::TEXT_MUTED),
+                text(rules_hint).size(12).color(palette::TEXT_MUTED),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -159,12 +165,7 @@ impl ProtectState {
             .height(Length::Fill);
 
         if let Some(note) = &self.status_note {
-            col = col.push(
-                container(text(note).size(12).color(palette::ACCENT_SMART))
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(card_style),
-            );
+            col = col.push(status_banner(note, looks_like_error(note)));
         }
 
         let body: Element<'a, M> = match self.tab {
@@ -243,7 +244,7 @@ impl ProtectState {
             );
         }
 
-        let mut list = column![].spacing(10);
+        let mut list = column![].spacing(10).padding(SCROLL_CONTENT_PAD);
         if self.scanning {
             let cur_line = self
                 .progress_current
@@ -363,7 +364,11 @@ impl ProtectState {
                         text("Ready for offline YARA-X scan")
                             .size(16)
                             .color(palette::TEXT_PRIMARY),
-                        text("Select a folder above to scan with embedded macOS rules + any custom .yar/.yara files in yara.d/.")
+                        text(if cfg!(target_os = "windows") {
+                            "Select a folder above to scan with embedded offline rules + any custom .yar/.yara files in yara.d\\."
+                        } else {
+                            "Select a folder above to scan with embedded macOS rules + any custom .yar/.yara files in yara.d/."
+                        })
                             .size(12)
                             .color(palette::TEXT_MUTED),
                     ]
@@ -393,27 +398,39 @@ impl ProtectState {
         &'a self,
         map_msg: impl Fn(ProtectMsg) -> M + Copy + 'a,
     ) -> Element<'a, M> {
-        let bar = row![
-            button(
-                text(if self.audit_loading {
-                    "Auditing…"
-                } else {
-                    "Run Persistence Audit"
-                })
-                .size(12)
-            )
-            .padding([6, 12])
-            .style(primary_button_style(palette::ACCENT_SMART))
-            .on_press(map_msg(ProtectMsg::RunAudit)),
-            container(text("")).width(Length::Fill),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let audit_btn = button(
+            text(if self.audit_loading {
+                "Auditing…"
+            } else {
+                "Run Persistence Audit"
+            })
+            .size(12),
+        )
+        .padding([6, 12])
+        .style(primary_button_style(palette::ACCENT_SMART));
+        let audit_btn = if self.audit_loading {
+            audit_btn
+        } else {
+            audit_btn.on_press(map_msg(ProtectMsg::RunAudit))
+        };
 
-        let mut list = column![].spacing(10);
+        let bar = row![audit_btn, container(text("")).width(Length::Fill),]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        let mut list = column![].spacing(10).padding(SCROLL_CONTENT_PAD);
         if let Some(rep) = &self.audit_report {
-            list = list.push(
-                text(format!(
+            let summary = if cfg!(target_os = "windows") || rep.tcc_skipped == 0 {
+                format!(
+                    "{} launch items • {} shell files • {} cron entries • {} finding(s) • {} browser extension(s)",
+                    rep.launch_items_checked,
+                    rep.shell_files_checked,
+                    rep.cron_entries_checked,
+                    rep.findings.len(),
+                    rep.browser_extensions.len(),
+                )
+            } else {
+                format!(
                     "{} launch items • {} shell files • {} cron entries • {} finding(s) • {} browser extension(s) ({} TCC skipped)",
                     rep.launch_items_checked,
                     rep.shell_files_checked,
@@ -421,10 +438,9 @@ impl ProtectState {
                     rep.findings.len(),
                     rep.browser_extensions.len(),
                     rep.tcc_skipped,
-                ))
-                .size(12)
-                .color(palette::TEXT_MUTED),
-            );
+                )
+            };
+            list = list.push(text(summary).size(12).color(palette::TEXT_MUTED));
 
             if rep.findings.is_empty() {
                 list = list.push(
@@ -548,9 +564,11 @@ impl ProtectState {
                 .padding([6, 12])
                 .style(secondary_button_style)
                 .on_press(map_msg(ProtectMsg::LoadQuarantine)),
-            text(
+            text(if cfg!(target_os = "windows") {
+                "Isolated quarantine storage — items are never executed and can be restored in one click."
+            } else {
                 "0700 isolated storage — items are never executed and can be restored in one click."
-            )
+            })
             .size(12)
             .color(palette::TEXT_MUTED),
             container(text("")).width(Length::Fill),
@@ -558,7 +576,7 @@ impl ProtectState {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let mut list = column![].spacing(10);
+        let mut list = column![].spacing(10).padding(SCROLL_CONTENT_PAD);
         if self.quarantine_sessions.is_empty() {
             list = list.push(
                 container(

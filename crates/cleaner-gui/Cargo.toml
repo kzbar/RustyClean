@@ -13,8 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 cleaner-core.workspace = true
-cleaner-macos.workspace = true
-cleaner-monitor = { path = "../cleaner-monitor" }
 cleaner-protect = { path = "../cleaner-protect" }
 iced.workspace = true
 serde.workspace = true
@@ -22,6 +20,12 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 bytesize.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cleaner-macos.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+cleaner-windows.workspace = true
 
 [lints]
 workspace = true

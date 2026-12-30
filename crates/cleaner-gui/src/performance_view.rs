@@ -8,10 +8,10 @@ use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
 
 use crate::theme::{
-    badge_style, card_style, palette, primary_button_style, secondary_button_style,
-    tab_button_style,
+    SCROLL_CONTENT_PAD, badge_style, card_style, palette, primary_button_style,
+    secondary_button_style, tab_button_style,
 };
-use crate::widgets::divider;
+use crate::widgets::{divider, looks_like_error, status_banner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PerfTab {
@@ -58,14 +58,18 @@ impl PerformanceState {
             MemoryPressure::Unknown => palette::TEXT_MUTED,
         };
 
+        let subtitle = if cfg!(target_os = "windows") {
+            "Safe Windows maintenance tasks and Startup items overview."
+        } else {
+            "Safe macOS maintenance tasks and reversible LaunchAgent/LaunchDaemon management."
+        };
+
         let header = row![
             column![
                 text("Performance & Startup")
                     .size(26)
                     .color(palette::TEXT_PRIMARY),
-                text("Safe macOS maintenance tasks and reversible LaunchAgent/LaunchDaemon management.")
-                    .size(13)
-                    .color(palette::TEXT_MUTED),
+                text(subtitle).size(13).color(palette::TEXT_MUTED),
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -96,12 +100,7 @@ impl PerformanceState {
             .height(Length::Fill);
 
         if let Some(log) = &self.output_log {
-            col = col.push(
-                container(text(log).size(12).color(palette::ACCENT_SMART))
-                    .padding(10)
-                    .width(Length::Fill)
-                    .style(card_style),
-            );
+            col = col.push(status_banner(log, looks_like_error(log)));
         }
 
         let body: Element<'a, M> = match self.tab {
@@ -116,7 +115,7 @@ impl PerformanceState {
         &'a self,
         map_msg: impl Fn(PerfMsg) -> M + Copy + 'a,
     ) -> Element<'a, M> {
-        let mut list = column![].spacing(10);
+        let mut list = column![].spacing(10).padding(SCROLL_CONTENT_PAD);
 
         for task in &self.tasks {
             let mut top = row![
@@ -146,19 +145,23 @@ impl PerformanceState {
 
             if task.available {
                 let id = task.id;
-                top = top
-                    .push(
-                        button(text("Preview (Dry-Run)").size(12))
-                            .padding([5, 10])
-                            .style(secondary_button_style)
-                            .on_press(map_msg(PerfMsg::PreviewTask(id))),
-                    )
-                    .push(
-                        button(text("Run").size(12))
-                            .padding([5, 14])
-                            .style(primary_button_style(palette::ACCENT_SMART))
-                            .on_press(map_msg(PerfMsg::RequestRunTask(id))),
-                    );
+                let preview_btn = button(text("Preview (Dry-Run)").size(12))
+                    .padding([5, 10])
+                    .style(secondary_button_style);
+                let preview_btn = if self.busy {
+                    preview_btn
+                } else {
+                    preview_btn.on_press(map_msg(PerfMsg::PreviewTask(id)))
+                };
+                let run_btn = button(text(if self.busy { "Running…" } else { "Run" }).size(12))
+                    .padding([5, 14])
+                    .style(primary_button_style(palette::ACCENT_SMART));
+                let run_btn = if self.busy {
+                    run_btn
+                } else {
+                    run_btn.on_press(map_msg(PerfMsg::RequestRunTask(id)))
+                };
+                top = top.push(preview_btn).push(run_btn);
             } else {
                 top = top.push(
                     container(text("Unavailable on this OS").size(11))
@@ -179,8 +182,14 @@ impl PerformanceState {
             );
         }
 
+        let info_line = if cfg!(target_os = "windows") {
+            "All maintenance tasks run fixed, safe built-in Windows utilities (no arbitrary shell commands)."
+        } else {
+            "All privileged actions use closed PrivilegedOp commands with POSIX escaping."
+        };
+
         let bar = row![
-            text("All privileged actions use closed PrivilegedOp commands with POSIX escaping.")
+            text(info_line)
                 .size(12)
                 .color(palette::TEXT_MUTED)
                 .width(Length::Fill),
@@ -207,19 +216,30 @@ impl PerformanceState {
         &'a self,
         map_msg: impl Fn(PerfMsg) -> M + Copy + 'a,
     ) -> Element<'a, M> {
-        let bar = row![
-            text(format!(
+        let startup_heading = if cfg!(target_os = "windows") {
+            "Startup Items (Windows Registry & Startup Folder — read-only)".to_string()
+        } else {
+            format!(
                 "LaunchAgents & LaunchDaemons ({} found • com.apple.* protected)",
                 self.launch_items.len()
-            ))
-            .size(13)
-            .color(palette::TEXT_PRIMARY)
-            .width(Length::Fill),
+            )
+        };
+        let settings_btn_label = if cfg!(target_os = "windows") {
+            "Open Startup Apps Settings"
+        } else {
+            "Open Login Items Settings"
+        };
+
+        let bar = row![
+            text(startup_heading)
+                .size(13)
+                .color(palette::TEXT_PRIMARY)
+                .width(Length::Fill),
             button(text("Refresh").size(12))
                 .padding([5, 12])
                 .style(secondary_button_style)
                 .on_press(map_msg(PerfMsg::LoadStartup)),
-            button(text("Open Login Items Settings").size(12))
+            button(text(settings_btn_label).size(12))
                 .padding([5, 12])
                 .style(primary_button_style(palette::ACCENT_SMART))
                 .on_press(map_msg(PerfMsg::OpenLoginItemsSettings)),
@@ -227,7 +247,7 @@ impl PerformanceState {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let mut list = column![].spacing(8);
+        let mut list = column![].spacing(8).padding(SCROLL_CONTENT_PAD);
         for (idx, item) in self.launch_items.iter().enumerate() {
             let status_text = if item.disabled {
                 "Disabled"
@@ -296,15 +316,21 @@ impl PerformanceState {
         }
 
         if !self.btm_items.is_empty() {
-            list = list.push(divider());
-            list = list.push(
-                text(format!(
+            if !self.launch_items.is_empty() {
+                list = list.push(divider());
+            }
+            let btm_heading = if cfg!(target_os = "windows") {
+                format!(
+                    "Registry Run Keys & Startup Folder ({} items; manage in Windows Settings → Startup)",
+                    self.btm_items.len()
+                )
+            } else {
+                format!(
                     "Login Items & Extensions (BTM Read-Only — {} items; manage in System Settings)",
                     self.btm_items.len()
-                ))
-                .size(13)
-                .color(palette::TEXT_MUTED),
-            );
+                )
+            };
+            list = list.push(text(btm_heading).size(13).color(palette::TEXT_MUTED));
             for b in self.btm_items.iter().take(40) {
                 list = list.push(
                     row![

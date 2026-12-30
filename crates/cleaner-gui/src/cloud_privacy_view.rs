@@ -12,10 +12,12 @@ use iced::widget::{button, checkbox, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
 
 use crate::theme::{
-    FONT_MONO, badge_style, banner_warn_style, card_style, danger_button_style, mono_chip_style,
-    palette, primary_button_style, secondary_button_style, tab_button_style,
+    FONT_MONO, SCROLL_CONTENT_PAD, badge_style, banner_warn_style, card_style, danger_button_style,
+    mono_chip_style, palette, primary_button_style, secondary_button_style, tab_button_style,
 };
-use crate::widgets::{divider, format_compact_path, path_tooltip, risk_badge};
+use crate::widgets::{
+    divider, format_compact_path, looks_like_error, path_tooltip, risk_badge, status_banner,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CloudPrivacyTab {
@@ -104,12 +106,7 @@ impl CloudPrivacyState {
             .height(Length::Fill);
 
         if let Some(note) = &self.status_note {
-            col = col.push(
-                container(text(note).size(12).color(palette::ACCENT_SMART))
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(card_style),
-            );
+            col = col.push(status_banner(note, looks_like_error(note)));
         }
 
         let body: Element<'a, M> = match self.tab {
@@ -124,38 +121,50 @@ impl CloudPrivacyState {
         &'a self,
         map_msg: impl Fn(CloudPrivacyMsg) -> M + Copy + 'a,
     ) -> Element<'a, M> {
+        let scan_cloud_btn = button(
+            text(if self.scanning {
+                "Scanning…"
+            } else {
+                "Scan Cloud Roots"
+            })
+            .size(12),
+        )
+        .padding([6, 12])
+        .style(primary_button_style(palette::ACCENT_SMART));
+        let scan_cloud_btn = if self.scanning {
+            scan_cloud_btn
+        } else {
+            scan_cloud_btn.on_press(map_msg(CloudPrivacyMsg::ScanCloud))
+        };
+
         let bar = row![
             text("Cloud Storage (Evict-Only — unsynced items are strictly locked)")
                 .size(13)
                 .color(palette::TEXT_PRIMARY)
                 .width(Length::Fill),
-            button(
-                text(if self.scanning {
-                    "Scanning…"
-                } else {
-                    "Scan Cloud Roots"
-                })
-                .size(12)
-            )
-            .padding([6, 12])
-            .style(primary_button_style(palette::ACCENT_SMART))
-            .on_press(map_msg(CloudPrivacyMsg::ScanCloud)),
+            scan_cloud_btn,
         ]
         .align_y(Alignment::Center);
 
-        let mut list = column![].spacing(8);
+        let mut list = column![].spacing(8).padding(SCROLL_CONTENT_PAD);
         if let Some(rep) = &self.cloud {
-            list = list.push(
-                text(format!(
+            let cloud_summary = if cfg!(target_os = "windows") || rep.skipped_tcc == 0 {
+                format!(
+                    "{} cloud root(s) • {} evictable • {} locked unsynced",
+                    rep.roots.len(),
+                    ByteSize::b(rep.evictable_bytes),
+                    rep.locked_unsynced_count,
+                )
+            } else {
+                format!(
                     "{} cloud root(s) • {} evictable • {} locked unsynced • {} TCC skipped",
                     rep.roots.len(),
                     ByteSize::b(rep.evictable_bytes),
                     rep.locked_unsynced_count,
                     rep.skipped_tcc,
-                ))
-                .size(12)
-                .color(palette::TEXT_MUTED),
-            );
+                )
+            };
+            list = list.push(text(cloud_summary).size(12).color(palette::TEXT_MUTED));
 
             for item in rep.items.iter().take(120) {
                 let status_color = match item.status {
@@ -198,8 +207,13 @@ impl CloudPrivacyState {
                             ))),
                     );
                 } else {
+                    let fm = if cfg!(target_os = "windows") {
+                        "Explorer"
+                    } else {
+                        "Finder"
+                    };
                     r = r.push(
-                        button(text("Finder").size(11))
+                        button(text(fm).size(11))
                             .padding([4, 8])
                             .style(secondary_button_style)
                             .on_press(map_msg(CloudPrivacyMsg::RevealInFinder(item.path.clone()))),
@@ -268,31 +282,42 @@ impl CloudPrivacyState {
         map_msg: impl Fn(CloudPrivacyMsg) -> M + Copy + 'a,
     ) -> Element<'a, M> {
         let (sel_count, sel_bytes) = self.privacy_selection_summary();
+        let scan_privacy_btn = button(
+            text(if self.scanning {
+                "Scanning…"
+            } else {
+                "Scan Browsers"
+            })
+            .size(12),
+        )
+        .padding([6, 12])
+        .style(primary_button_style(palette::ACCENT_SMART));
+        let scan_privacy_btn = if self.scanning {
+            scan_privacy_btn
+        } else {
+            scan_privacy_btn.on_press(map_msg(CloudPrivacyMsg::ScanPrivacy))
+        };
+
         let mut bar = row![
             text("Browser Privacy (File-Level, 100% Pure Rust)")
                 .size(13)
                 .color(palette::TEXT_PRIMARY)
                 .width(Length::Fill),
-            button(
-                text(if self.scanning {
-                    "Scanning…"
-                } else {
-                    "Scan Browsers"
-                })
-                .size(12)
-            )
-            .padding([6, 12])
-            .style(primary_button_style(palette::ACCENT_SMART))
-            .on_press(map_msg(CloudPrivacyMsg::ScanPrivacy)),
+            scan_privacy_btn,
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
         if sel_count > 0 {
+            let clean_verb = if cfg!(target_os = "windows") {
+                "Recycle Selected"
+            } else {
+                "Trash Selected"
+            };
             bar = bar.push(
                 button(
                     text(format!(
-                        "Trash Selected ({sel_count} • {})",
+                        "{clean_verb} ({sel_count} • {})",
                         ByteSize::b(sel_bytes)
                     ))
                     .size(12),
@@ -303,7 +328,7 @@ impl CloudPrivacyState {
             );
         }
 
-        let mut list = column![].spacing(8);
+        let mut list = column![].spacing(8).padding(SCROLL_CONTENT_PAD);
         if let Some(rep) = &self.privacy {
             for b in &rep.running_browsers {
                 list = list.push(
@@ -322,17 +347,23 @@ impl CloudPrivacyState {
                 );
             }
 
-            list = list.push(
-                text(format!(
+            let priv_summary = if cfg!(target_os = "windows") || rep.skipped_tcc == 0 {
+                format!(
+                    "{} items across {} browser(s) • {} allocated",
+                    rep.items.len(),
+                    rep.browsers_found.len(),
+                    ByteSize::b(rep.total_allocated),
+                )
+            } else {
+                format!(
                     "{} items across {} browser(s) • {} allocated • {} TCC skipped",
                     rep.items.len(),
                     rep.browsers_found.len(),
                     ByteSize::b(rep.total_allocated),
                     rep.skipped_tcc,
-                ))
-                .size(12)
-                .color(palette::TEXT_MUTED),
-            );
+                )
+            };
+            list = list.push(text(priv_summary).size(12).color(palette::TEXT_MUTED));
 
             for item in &rep.items {
                 let checked = !item.browser_running && self.selected_privacy.contains(&item.path);

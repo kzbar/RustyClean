@@ -11,12 +11,12 @@ use bytesize::ByteSize;
 use cleaner_core::model::{
     ActionKind, Candidate, Confidence, Fingerprint, ModuleId, Risk, RuleId, Sizes,
 };
+use cleaner_core::platform_types::VolumeCapacity;
 use cleaner_core::space_lens::layout::{
     BubbleLayout, LayoutMode, OTHERS_NODE_ID, TreemapLayout, compute_bubble_layout_opts,
     compute_treemap_layout_opts,
 };
-use cleaner_core::space_lens::{DEFAULT_TOP_K, NodeKind, SpaceTree};
-use cleaner_macos::VolumeCapacity;
+use cleaner_core::space_lens::{DEFAULT_TOP_K, NONE_IDX, NodeKind, SpaceTree};
 use iced::alignment::{Horizontal, Vertical};
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry, Path, Stroke, Text};
@@ -25,8 +25,8 @@ use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, 
 use tokio_util::sync::CancellationToken;
 
 use crate::theme::{
-    FONT_MONO, card_style, danger_button_style, elevated_card_style, mono_chip_style, palette,
-    primary_button_style, secondary_button_style, tab_button_style,
+    FONT_MONO, SCROLL_CONTENT_PAD, card_style, danger_button_style, elevated_card_style,
+    mono_chip_style, palette, primary_button_style, secondary_button_style, tab_button_style,
 };
 use crate::widgets::divider;
 
@@ -54,6 +54,7 @@ pub enum SpaceMsg {
         bytes: u64,
     },
     ScanFinished(u64, Arc<SpaceTree>, Option<VolumeCapacity>),
+    VolumeRefreshed(Option<VolumeCapacity>),
     FocusNode(u32),
     HoverNode(Option<u32>),
     PanBy(f32, f32),
@@ -91,6 +92,8 @@ pub struct SpaceLensState {
     pub pan: iced::Vector,
     /// Interactive zoom factor (`0.6..=8.0`).
     pub view_zoom: f32,
+    /// Live chart canvas dimensions (updated on window resize/maximize).
+    pub canvas_size: Size,
     /// When `true`, expands tiny remainder items instead of folding them into `"Others"`.
     pub expand_others: bool,
     pub basket: BTreeMap<PathBuf, Candidate>,
@@ -99,7 +102,14 @@ pub struct SpaceLensState {
     pub progress_items: u64,
     pub progress_bytes: u64,
     pub cancel: Option<CancellationToken>,
+    pub cleaning: bool,
+    pub clean_permanent: bool,
+    pub clean_completed: u64,
+    pub clean_total: u64,
+    pub clean_phase: String,
+    pub clean_current_path: Option<PathBuf>,
     pub status_note: Option<String>,
+    pub status_is_error: bool,
 }
 
 impl SpaceLensState {
@@ -120,6 +130,7 @@ impl SpaceLensState {
             zoom_start: None,
             pan: iced::Vector::new(0.0, 0.0),
             view_zoom: 1.0,
+            canvas_size: Size::new(CHART_WIDTH, CHART_HEIGHT),
             expand_others: false,
             basket: BTreeMap::new(),
             scanning: false,
@@ -127,7 +138,14 @@ impl SpaceLensState {
             progress_items: 0,
             progress_bytes: 0,
             cancel: None,
+            cleaning: false,
+            clean_permanent: false,
+            clean_completed: 0,
+            clean_total: 0,
+            clean_phase: String::new(),
+            clean_current_path: None,
             status_note: None,
+            status_is_error: false,
         }
     }
 
@@ -174,26 +192,45 @@ impl SpaceLensState {
         }
     }
 
+    pub fn set_viewport_size(&mut self, size: Size) {
+        let clamped = Size::new(size.width.max(360.0), size.height.max(280.0));
+        if (clamped.width - self.canvas_size.width).abs() < 6.0
+            && (clamped.height - self.canvas_size.height).abs() < 6.0
+        {
+            return;
+        }
+        self.canvas_size = clamped;
+        self.recompute_layouts_inner(false);
+    }
+
     pub fn recompute_layouts(&mut self) {
+        self.recompute_layouts_inner(true);
+    }
+
+    fn recompute_layouts_inner(&mut self, animate: bool) {
         let Some(tree) = &self.tree else {
             return;
         };
+        let w = self.canvas_size.width.max(360.0);
+        let h = self.canvas_size.height.max(280.0);
         self.bubble_layout = Some(compute_bubble_layout_opts(
             tree,
             self.focus_node,
-            CHART_WIDTH,
-            CHART_HEIGHT,
+            w,
+            h,
             self.expand_others,
         ));
         self.treemap_layout = Some(compute_treemap_layout_opts(
             tree,
             self.focus_node,
-            CHART_WIDTH,
-            CHART_HEIGHT,
+            w,
+            h,
             self.expand_others,
         ));
         self.static_cache.clear();
-        self.zoom_start = Some(Instant::now());
+        if animate {
+            self.zoom_start = Some(Instant::now());
+        }
     }
 
     pub fn focus(&mut self, node_id: u32) {
@@ -269,6 +306,57 @@ impl SpaceLensState {
         self.basket.values().map(|c| c.sizes.allocated).sum()
     }
 
+    /// Prune deleted/trashed paths from the in-memory Space Lens tree and
+    /// immediately recompute layouts so both the list and Bubbles/Treemap
+    /// canvas reflect the removal without a full rescan.
+    pub fn prune_deleted_paths(&mut self, removed: &[PathBuf]) -> usize {
+        if removed.is_empty() {
+            return 0;
+        }
+        let Some(tree_arc) = self.tree.as_mut() else {
+            return 0;
+        };
+        let tree = Arc::make_mut(tree_arc);
+
+        // Capture focus_node -> root ancestor chain before pruning so we can
+        // step up to the nearest surviving parent if the focused folder itself
+        // was deleted.
+        let mut focus_chain = Vec::new();
+        let mut cur = self.focus_node;
+        while cur != NONE_IDX {
+            focus_chain.push(cur);
+            if cur == 0 {
+                break;
+            }
+            cur = tree
+                .nodes
+                .get(cur as usize)
+                .map(|n| n.parent)
+                .unwrap_or(NONE_IDX);
+        }
+
+        let pruned = tree.prune_paths(removed);
+        if pruned == 0 {
+            return 0;
+        }
+
+        let next_focus = focus_chain
+            .into_iter()
+            .find(|&id| {
+                id == 0
+                    || tree
+                        .nodes
+                        .get(id as usize)
+                        .is_some_and(|n| n.parent != NONE_IDX)
+            })
+            .unwrap_or(0);
+        self.focus_node = next_focus;
+        self.hovered = None;
+        self.selected = None;
+        self.recompute_layouts();
+        pruned
+    }
+
     pub fn view<'a, M: 'a + Clone>(
         &'a self,
         map_msg: impl Fn(SpaceMsg) -> M + Copy + 'a,
@@ -295,19 +383,33 @@ impl SpaceLensState {
             );
         } else {
             let h = self.home.clone();
-            top_bar = top_bar
-                .push(
-                    button(text("Scan ~").size(13))
-                        .padding([6, 12])
-                        .style(primary_button_style(palette::ACCENT_SMART))
-                        .on_press(map_msg(SpaceMsg::ScanPath(h))),
-                )
-                .push(
+            top_bar = top_bar.push(
+                button(text("Scan ~").size(13))
+                    .padding([6, 12])
+                    .style(primary_button_style(palette::ACCENT_SMART))
+                    .on_press(map_msg(SpaceMsg::ScanPath(h))),
+            );
+            #[cfg(target_os = "macos")]
+            {
+                top_bar = top_bar.push(
                     button(text("Applications").size(13))
                         .padding([6, 12])
                         .style(secondary_button_style)
                         .on_press(map_msg(SpaceMsg::ScanPath(PathBuf::from("/Applications")))),
-                )
+                );
+            }
+            #[cfg(target_os = "windows")]
+            {
+                top_bar = top_bar.push(
+                    button(text("Program Files").size(13))
+                        .padding([6, 12])
+                        .style(secondary_button_style)
+                        .on_press(map_msg(SpaceMsg::ScanPath(PathBuf::from(
+                            r"C:\Program Files",
+                        )))),
+                );
+            }
+            top_bar = top_bar
                 .push(
                     button(text("Bubbles").size(13))
                         .padding([6, 12])
@@ -356,10 +458,68 @@ impl SpaceLensState {
             );
         }
 
-        if let Some(note) = &self.status_note {
+        if self.cleaning {
+            let total = self.clean_total.max(1);
+            let current_idx = (self.clean_completed + 1).min(total);
+            let pct = if self.clean_completed == 0 {
+                // Visible activity fill while the first (potentially multi-GiB) item is processing.
+                18.0_f32
+            } else {
+                ((self.clean_completed as f32 / total as f32) * 100.0).clamp(5.0, 100.0)
+            };
+            let current_label = self
+                .clean_current_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "Preparing…".to_string());
+            let accent = if self.clean_permanent {
+                palette::RISK_HIGH
+            } else {
+                palette::ACCENT_SMART
+            };
+            let progress_bar = iced::widget::progress_bar(0.0..=100.0, pct)
+                .girth(6)
+                .length(Length::Fill);
+
             col = col.push(
-                container(text(note).size(12).color(palette::RISK_REVIEW))
-                    .padding([6, 10])
+                container(
+                    column![
+                        row![
+                            text(&self.clean_phase).size(13).color(accent),
+                            container(
+                                text(format!("{current_idx} / {total} item(s)"))
+                                    .size(11)
+                                    .font(FONT_MONO)
+                                    .color(palette::TEXT_PRIMARY),
+                            )
+                            .padding([2, 7])
+                            .style(mono_chip_style),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                        progress_bar,
+                        text(current_label)
+                            .size(11)
+                            .font(FONT_MONO)
+                            .color(palette::TEXT_SECONDARY),
+                    ]
+                    .spacing(6),
+                )
+                .padding([10, 12])
+                .width(Length::Fill)
+                .style(elevated_card_style),
+            );
+        }
+
+        if let Some(note) = &self.status_note {
+            let note_color = if self.status_is_error {
+                palette::RISK_HIGH
+            } else {
+                palette::RISK_REVIEW
+            };
+            col = col.push(
+                container(text(note).size(12).color(note_color))
+                    .padding([8, 12])
                     .width(Length::Fill)
                     .style(card_style),
             );
@@ -396,7 +556,11 @@ impl SpaceLensState {
                 container(
                     column![
                         text("Interactive Storage Map").size(20).color(palette::TEXT_PRIMARY),
-                        text("Click 'Scan ~' or 'Applications' to inspect folder sizes, APFS clone reclaimable space, and cloud placeholders.")
+                        text(if cfg!(target_os = "windows") {
+                            "Click 'Scan ~' or 'Program Files' to inspect folder sizes and large directories."
+                        } else {
+                            "Click 'Scan ~' or 'Applications' to inspect folder sizes, APFS clone reclaimable space, and cloud placeholders."
+                        })
                             .size(13)
                             .color(palette::TEXT_MUTED),
                     ]
@@ -482,8 +646,8 @@ impl SpaceLensState {
             pan: self.pan,
             view_zoom: self.view_zoom,
         })
-        .width(Length::Fixed(CHART_WIDTH))
-        .height(Length::Fixed(CHART_HEIGHT))
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into();
 
         let chart_mapped = container(
@@ -492,9 +656,10 @@ impl SpaceLensState {
                 divider(),
                 container(canvas_widget.map(map_msg))
                     .width(Length::Fill)
-                    .center_x(Length::Fill),
+                    .height(Length::Fill),
             ]
-            .spacing(8),
+            .spacing(8)
+            .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -549,12 +714,7 @@ impl SpaceLensState {
             }
         }
 
-        let mut rows_col = column![].spacing(6).padding(iced::Padding {
-            top: 0.0,
-            right: 12.0,
-            bottom: 0.0,
-            left: 0.0,
-        });
+        let mut rows_col = column![].spacing(6).padding(SCROLL_CONTENT_PAD);
         for &cid in children.iter().take(120) {
             let n = &tree.nodes[cid as usize];
             let prefix = match n.kind {
@@ -610,8 +770,13 @@ impl SpaceLensState {
             bottom_row = bottom_row.push(container(text("")).width(Length::Fill));
 
             if !matches!(n.kind, NodeKind::Collapsed) {
+                let reveal_label = if cfg!(target_os = "windows") {
+                    "Explorer"
+                } else {
+                    "Finder"
+                };
                 bottom_row = bottom_row.push(
-                    button(text("Finder").size(11))
+                    button(text(reveal_label).size(11))
                         .padding([4, 10])
                         .style(secondary_button_style)
                         .on_press(map_msg(SpaceMsg::RevealInFinder(path))),
@@ -641,6 +806,34 @@ impl SpaceLensState {
             rows_col = rows_col.push(card);
         }
 
+        let basket_busy = self.cleaning;
+        let basket_empty = self.basket.is_empty();
+        let clear_btn = button(text("Clear").size(12))
+            .padding([6, 14])
+            .style(secondary_button_style);
+        let clear_btn = if !basket_busy && !basket_empty {
+            clear_btn.on_press(map_msg(SpaceMsg::ClearBasket))
+        } else {
+            clear_btn
+        };
+
+        let review_label = if basket_busy {
+            "Cleaning…"
+        } else if cfg!(target_os = "windows") {
+            "Review & Clean"
+        } else {
+            "Review & Trash"
+        };
+        let review_btn = button(text(review_label).size(12))
+            .width(Length::Fill)
+            .padding([6, 12])
+            .style(primary_button_style(palette::RISK_SAFE));
+        let review_btn = if !basket_busy && !basket_empty {
+            review_btn.on_press(map_msg(SpaceMsg::ReviewBasket))
+        } else {
+            review_btn
+        };
+
         // Removal basket footer (always routed to Review → ApprovedPlan).
         let basket_box = container(
             column![
@@ -663,19 +856,9 @@ impl SpaceLensState {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                row![
-                    button(text("Clear").size(12))
-                        .padding([6, 14])
-                        .style(secondary_button_style)
-                        .on_press(map_msg(SpaceMsg::ClearBasket)),
-                    button(text("Review & Trash").size(12))
-                        .width(Length::Fill)
-                        .padding([6, 12])
-                        .style(primary_button_style(palette::RISK_SAFE))
-                        .on_press(map_msg(SpaceMsg::ReviewBasket)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                row![clear_btn, review_btn]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
             ]
             .spacing(8),
         )
@@ -1036,11 +1219,12 @@ impl canvas::Program<SpaceMsg> for SpaceLensCanvas<'_> {
             }
         }
 
-        // Crisp floating hover tooltip card (shows full name, size, and reclaimable size even for tiny nodes).
+        // Layer 3: Dedicated unscaled floating hover tooltip HUD (opaque card + shadow + 4-quadrant flip).
+        let mut tooltip_frame = canvas::Frame::new(renderer, bounds.size());
         if let Some(nid) = self.hovered
             && let Some(pos) = cursor.position_in(bounds)
         {
-            let (line1, line2) = if nid == OTHERS_NODE_ID {
+            let (raw_title, raw_path, raw_meta) = if nid == OTHERS_NODE_ID {
                 let o = match self.layout_mode {
                     LayoutMode::Bubbles => self.bubbles.and_then(|l| l.others),
                     LayoutMode::Treemap => self.treemap.and_then(|l| l.others),
@@ -1048,54 +1232,100 @@ impl canvas::Program<SpaceMsg> for SpaceLensCanvas<'_> {
                 .unwrap_or_default();
                 (
                     format!("Others ({} smaller items)", o.count),
-                    format!("{} • click to expand", ByteSize::b(o.allocated)),
+                    "Click to expand grouped remainder items".to_string(),
+                    format!("{} allocated", ByteSize::b(o.allocated)),
                 )
             } else if let Some(node) = self.tree.nodes.get(nid as usize) {
                 let name = self.tree.name_of(nid).to_string();
-                let detail = if node.allocated > 0 && node.reclaimable < node.allocated {
+                let full_path = self.tree.path_of(nid).display().to_string();
+                let meta = if node.allocated > 0 && node.reclaimable < node.allocated {
                     format!(
-                        "{} • reclaimable {}",
+                        "{} • reclaimable {} • {} file(s)",
                         ByteSize::b(node.allocated),
-                        ByteSize::b(node.reclaimable)
+                        ByteSize::b(node.reclaimable),
+                        node.files
                     )
                 } else {
                     format!("{} • {} file(s)", ByteSize::b(node.allocated), node.files)
                 };
-                (name, detail)
+                (name, full_path, meta)
             } else {
-                (String::new(), String::new())
+                (String::new(), String::new(), String::new())
             };
 
-            if !line1.is_empty() {
-                let max_len = line1.chars().count().max(line2.chars().count());
-                let tip_w = ((max_len as f32) * 6.8 + 20.0).clamp(130.0, bounds.width - 16.0);
-                let tip_h = 40.0f32;
-                let tx = (pos.x + 14.0).min((bounds.width - tip_w - 8.0).max(8.0));
-                let ty = if pos.y + 14.0 + tip_h <= bounds.height - 6.0 {
-                    pos.y + 14.0
+            if !raw_title.is_empty() {
+                let max_chars_raw = raw_title
+                    .chars()
+                    .count()
+                    .max(raw_path.chars().count())
+                    .max(raw_meta.chars().count());
+                let max_tip_w = (bounds.width - 16.0).clamp(180.0, 460.0);
+                let tip_w = ((max_chars_raw as f32) * 7.2 + 24.0).clamp(190.0, max_tip_w);
+                let tip_h = 58.0f32;
+
+                let max_fit_chars = ((tip_w - 20.0) / 7.1).floor().max(14.0) as usize;
+                let line1 = truncate_label(&raw_title, max_fit_chars);
+                let line2 = truncate_middle(&raw_path, max_fit_chars);
+                let line3 = truncate_label(&raw_meta, max_fit_chars);
+
+                // 4-quadrant edge flipping so tooltip never overlaps neighbors or clips off-canvas.
+                let tx = if pos.x + 16.0 + tip_w <= bounds.width - 8.0 {
+                    pos.x + 16.0
                 } else {
-                    (pos.y - tip_h - 10.0).max(8.0)
+                    (pos.x - tip_w - 16.0).max(8.0)
                 };
+                let ty = if pos.y + 16.0 + tip_h <= bounds.height - 8.0 {
+                    pos.y + 16.0
+                } else {
+                    (pos.y - tip_h - 14.0).max(8.0)
+                };
+
+                // Soft drop-shadow behind opaque card.
+                let shadow_rect =
+                    Path::rectangle(Point::new(tx + 2.0, ty + 3.0), Size::new(tip_w, tip_h));
+                tooltip_frame.fill(&shadow_rect, Color::from_rgba(0.0, 0.0, 0.0, 0.45));
+
+                // Opaque dark card (`#0D1117`) with crisp `#334155` border.
                 let tip_rect = Path::rectangle(Point::new(tx, ty), Size::new(tip_w, tip_h));
-                overlay.fill(&tip_rect, palette::SURFACE_ALT);
-                overlay.stroke(
+                tooltip_frame.fill(
+                    &tip_rect,
+                    Color::from_rgb(
+                        0x0D as f32 / 255.0,
+                        0x11 as f32 / 255.0,
+                        0x17 as f32 / 255.0,
+                    ),
+                );
+                tooltip_frame.stroke(
                     &tip_rect,
                     Stroke::default()
-                        .with_color(palette::BORDER)
-                        .with_width(1.0),
+                        .with_color(Color::from_rgb(
+                            0x33 as f32 / 255.0,
+                            0x41 as f32 / 255.0,
+                            0x55 as f32 / 255.0,
+                        ))
+                        .with_width(1.5),
                 );
-                overlay.fill_text(Text {
+
+                tooltip_frame.fill_text(Text {
                     content: line1,
-                    position: Point::new(tx + 9.0, ty + 7.0),
+                    position: Point::new(tx + 10.0, ty + 7.0),
                     color: palette::TEXT_PRIMARY,
-                    size: 10.5.into(),
+                    size: 11.0.into(),
                     font: FONT_MONO,
                     ..Text::default()
                 });
-                overlay.fill_text(Text {
+                tooltip_frame.fill_text(Text {
                     content: line2,
-                    position: Point::new(tx + 9.0, ty + 22.0),
+                    position: Point::new(tx + 10.0, ty + 24.0),
                     color: palette::TEXT_SECONDARY,
+                    size: 9.5.into(),
+                    font: FONT_MONO,
+                    ..Text::default()
+                });
+                tooltip_frame.fill_text(Text {
+                    content: line3,
+                    position: Point::new(tx + 10.0, ty + 40.0),
+                    color: palette::ACCENT_HOVER,
                     size: 9.5.into(),
                     font: FONT_MONO,
                     ..Text::default()
@@ -1103,7 +1333,11 @@ impl canvas::Program<SpaceMsg> for SpaceLensCanvas<'_> {
             }
         }
 
-        vec![static_geom, overlay.into_geometry()]
+        vec![
+            static_geom,
+            overlay.into_geometry(),
+            tooltip_frame.into_geometry(),
+        ]
     }
 }
 
@@ -1161,4 +1395,16 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
         out.push('…');
         out
     }
+}
+
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars < 10 {
+        return s.to_string();
+    }
+    let head_len = (max_chars - 1) * 42 / 100;
+    let tail_len = (max_chars - 1) - head_len;
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("{head}…{tail}")
 }

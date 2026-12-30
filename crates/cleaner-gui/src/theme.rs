@@ -15,6 +15,15 @@ pub const FONT_MONO: Font = Font::MONOSPACE;
 #[allow(dead_code)]
 pub const FONT_UI: Font = Font::DEFAULT;
 
+/// Standard inner padding for `column![]` widgets placed inside `scrollable(...)`
+/// so right-aligned buttons, badges, and sizes never crowd the vertical scrollbar.
+pub const SCROLL_CONTENT_PAD: iced::Padding = iced::Padding {
+    top: 0.0,
+    right: 14.0,
+    bottom: 4.0,
+    left: 0.0,
+};
+
 /// App-wide unified dark engineering palette (WCAG AAA ≥ 7:1 text contrast on surfaces).
 pub mod palette {
     use iced::Color;
@@ -296,11 +305,23 @@ pub fn nav_button_style(
 
 pub fn primary_button_style(accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
+        if matches!(status, button::Status::Disabled) {
+            return button::Style {
+                background: Some(Background::Color(palette::SURFACE_ALT)),
+                text_color: palette::TEXT_DIM,
+                border: Border {
+                    color: palette::BORDER,
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..button::Style::default()
+            };
+        }
         let is_royal = accent == palette::ACCENT;
         let bg = match status {
             button::Status::Hovered if is_royal => palette::ACCENT_HOVER,
             button::Status::Hovered => Color { a: 0.88, ..accent },
-            button::Status::Disabled => palette::SURFACE_ALT,
+            button::Status::Pressed => Color { a: 0.78, ..accent },
             _ => accent,
         };
         let text_color = if is_royal {
@@ -322,8 +343,21 @@ pub fn primary_button_style(accent: Color) -> impl Fn(&Theme, button::Status) ->
 }
 
 pub fn secondary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    if matches!(status, button::Status::Disabled) {
+        return button::Style {
+            background: Some(Background::Color(palette::SURFACE_ALT)),
+            text_color: palette::TEXT_DIM,
+            border: Border {
+                color: palette::BORDER,
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+            ..button::Style::default()
+        };
+    }
     let bg = match status {
         button::Status::Hovered => palette::SURFACE_ALT,
+        button::Status::Pressed => palette::BORDER,
         _ => palette::SURFACE,
     };
     button::Style {
@@ -345,9 +379,25 @@ pub fn tab_button_style(
     _accent: Color,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
+        if matches!(status, button::Status::Disabled) {
+            return button::Style {
+                background: Some(Background::Color(palette::SURFACE_ALT)),
+                text_color: palette::TEXT_DIM,
+                border: Border {
+                    color: palette::BORDER,
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..button::Style::default()
+            };
+        }
         if active {
             let bg = match status {
                 button::Status::Hovered => palette::ACCENT_HOVER,
+                button::Status::Pressed => Color {
+                    a: 0.80,
+                    ..palette::ACCENT
+                },
                 _ => palette::ACCENT,
             };
             button::Style {
@@ -363,6 +413,7 @@ pub fn tab_button_style(
         } else {
             let bg = match status {
                 button::Status::Hovered => palette::BORDER,
+                button::Status::Pressed => palette::SURFACE,
                 _ => palette::SURFACE_ALT,
             };
             button::Style {
@@ -382,11 +433,17 @@ pub fn tab_button_style(
 pub fn ghost_button_style(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
         button::Status::Hovered => palette::SURFACE_ALT,
+        button::Status::Pressed => palette::BORDER,
         _ => Color::TRANSPARENT,
+    };
+    let text_color = if matches!(status, button::Status::Disabled) {
+        palette::TEXT_DIM
+    } else {
+        palette::TEXT_PRIMARY
     };
     button::Style {
         background: Some(Background::Color(bg)),
-        text_color: palette::TEXT_PRIMARY,
+        text_color,
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
@@ -397,9 +454,25 @@ pub fn ghost_button_style(_theme: &Theme, status: button::Status) -> button::Sty
 }
 
 pub fn danger_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    if matches!(status, button::Status::Disabled) {
+        return button::Style {
+            background: Some(Background::Color(palette::SURFACE_ALT)),
+            text_color: palette::TEXT_DIM,
+            border: Border {
+                color: palette::BORDER,
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+            ..button::Style::default()
+        };
+    }
     let bg = match status {
         button::Status::Hovered => Color {
             a: 0.88,
+            ..palette::RISK_HIGH
+        },
+        button::Status::Pressed => Color {
+            a: 0.76,
             ..palette::RISK_HIGH
         },
         _ => palette::RISK_HIGH,

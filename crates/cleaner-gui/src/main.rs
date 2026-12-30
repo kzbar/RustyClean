@@ -3,11 +3,16 @@
 //! Contains `#![forbid(unsafe_code)]` and zero domain/business logic — all scanning,
 //! safety enforcement, execution, and audit restore live in `cleaner-core` and `cleaner-macos`.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 mod apps_view;
 mod cloud_privacy_view;
 mod clutter_view;
 mod performance_view;
+mod platform;
 mod protect_view;
 mod review;
 mod space_lens_view;
@@ -18,30 +23,42 @@ mod widgets;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::platform::{
+    FdaProbe, FdaStatus, LoginItemStatus, MacApfsProbe, MacAppPlatform, MacCloudProbe,
+    MacImageIoDecoder, MacLaunchController, MacProcessInspector, MacSpotlightProbe, MacTrasher,
+    SafePermanentDeleter, SoundEffect, fetch_sparkle_feed, host_info, is_low_power_mode_enabled,
+    launch_bundled_menubar, live_launchctl_snapshots, login_item_status, memory_pressure,
+    open_external_url, open_full_disk_access_settings, open_login_items_settings,
+    play_system_sound, probe_fda, read_btm_login_items, register_login_item, reveal_in_finder,
+    run_maintenance_task, unregister_login_item, volume_capacity_for_path,
+};
 use bytesize::ByteSize;
 use cleaner_core::apps::leftovers::{
     DEFAULT_ORPHAN_MIN_AGE_DAYS, SYSTEM_LIBRARY_DIRS, USER_LIBRARY_DIRS, discover_leftovers,
     find_orphans,
 };
-use cleaner_core::apps::updater::{SparkleUpdate, parse_sparkle_appcast_xml, version_is_newer};
+use cleaner_core::apps::updater::{
+    SparkleUpdate, UpgradeStage, UpgradeStreamEvent, parse_sparkle_appcast_xml, version_is_newer,
+};
 use cleaner_core::apps::{AppPlatform, default_app_roots, scan_installed_apps};
-use cleaner_core::audit::{AuditLog, AuditSessionSummary};
+use cleaner_core::audit::{AuditLog, AuditResult, AuditSessionSummary};
 use cleaner_core::cloud_privacy::cloud::{CloudProbe, authorize_evict, scan_cloud};
 use cleaner_core::cloud_privacy::privacy::{browser_allow_roots, scan_browser_privacy};
 use cleaner_core::clutter::duplicates::{DupConfig, find_duplicates};
 use cleaner_core::clutter::large_old::find_large_old;
 use cleaner_core::clutter::photos::find_similar_photos;
-use cleaner_core::env::{EnvResolver, HostInfo, RealFs};
+use cleaner_core::env::{AppDirs, EnvResolver, HostInfo, RealFs};
 use cleaner_core::executor::{
     ExecOptions, ExecProgress, ExecReport, ProcessInspector, RestoreReport, execute_plan,
     execute_plan_with_progress, restore_session,
 };
+use cleaner_core::maintenance::MaintenanceTaskId;
 use cleaner_core::maintenance::startup::{
     LaunchController, default_launch_dirs, discover_launch_items,
 };
-use cleaner_core::maintenance::{MaintenanceTaskId, maintenance_catalog};
 use cleaner_core::model::{
     ActionKind, Candidate, Confidence, Fingerprint, ModuleId, Risk, RuleId, SessionId, Sizes,
 };
@@ -52,16 +69,6 @@ use cleaner_core::scanner::{EventSink, ScanEvent};
 use cleaner_core::smart_care::{SmartCare, SmartCareConfig, is_smart_care_preselected};
 use cleaner_core::space_lens::{DEFAULT_TOP_K, SpaceTree};
 use cleaner_core::walker::WalkConfig;
-use cleaner_macos::{
-    FdaProbe, FdaStatus, LoginItemStatus, MacApfsProbe, MacAppPlatform, MacCloudProbe,
-    MacImageIoDecoder, MacLaunchController, MacProcessInspector, MacSpotlightProbe, MacTrasher,
-    SafePermanentDeleter, SoundEffect, VolumeCapacity, brew_outdated, brew_upgrade,
-    fetch_sparkle_feed, is_low_power_mode_enabled, launch_bundled_menubar,
-    live_launchctl_snapshots, login_item_status, memory_pressure, open_external_url,
-    open_full_disk_access_settings, open_login_items_settings, periodic_available,
-    play_system_sound, read_btm_login_items, register_login_item, resolve_lsregister,
-    reveal_in_finder, run_maintenance_task, unregister_login_item,
-};
 use cleaner_protect::audit::{CodeSignSummary, run_persistence_audit};
 use cleaner_protect::quarantine::{
     list_quarantined, quarantine_approved, restore_quarantine_session,
@@ -87,7 +94,7 @@ use crate::state::{
     ConfirmModal, GuiSettings, ModuleState, NavSection, ReviewData, ToastNotification,
 };
 use crate::theme::{
-    FONT_MONO, badge_style, banner_warn_style, card_style, danger_button_style,
+    FONT_MONO, SCROLL_CONTENT_PAD, badge_style, banner_warn_style, card_style, danger_button_style,
     elevated_card_style, ghost_button_style, modal_card_style, mono_chip_style, nav_button_style,
     palette, primary_button_style, rustyclean_theme, search_input_style, secondary_button_style,
     sidebar_style, tab_button_style, toast_style,
@@ -97,8 +104,39 @@ use crate::widgets::{
     path_tooltip, risk_badge,
 };
 
-/// Embedded 64×64 RGBA app icon (`@2x` for the 28×28 sidebar header logo).
+/// Embedded 64×64 RGBA app icon (`@2x` for the 28×28 sidebar header logo and window icon).
 const SIDEBAR_LOGO_PNG: &[u8] = include_bytes!("../../../assets/icon_64.png");
+
+fn load_app_icon() -> Option<iced::window::Icon> {
+    iced::window::icon::from_file_data(SIDEBAR_LOGO_PNG, None).ok()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_tray_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(
+        8,
+        |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            let mut rx = crate::platform::spawn_tray();
+            loop {
+                let next = tokio::task::spawn_blocking(move || rx.recv().map(|cmd| (cmd, rx)))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                match next {
+                    Some((cmd, rx_back)) => {
+                        let is_quit = cmd == crate::platform::TrayCommand::Quit;
+                        let _ = output.send(Message::TrayAction(cmd)).await;
+                        if is_quit {
+                            break;
+                        }
+                        rx = rx_back;
+                    }
+                    None => break,
+                }
+            }
+        },
+    )
+}
 
 fn main() -> iced::Result {
     iced::application(App::new, App::update, App::view)
@@ -106,7 +144,12 @@ fn main() -> iced::Result {
         .theme(App::theme)
         .default_font(FONT_MONO)
         .subscription(App::subscription)
-        .window_size((1180.0, 760.0))
+        .window(iced::window::Settings {
+            size: iced::Size::new(1180.0, 760.0),
+            min_size: Some(iced::Size::new(980.0, 660.0)),
+            icon: load_app_icon(),
+            ..Default::default()
+        })
         .run()
 }
 
@@ -122,26 +165,23 @@ struct HostContext {
 
 impl HostContext {
     fn load() -> Result<Self, String> {
-        let host = cleaner_macos::host_info().map_err(|e| format!("host info: {e}"))?;
+        let host = host_info().map_err(|e| format!("host info: {e}"))?;
         let guard = SafetyGuard::builder(&host.home)
             .build()
             .map_err(|e| format!("safety guard: {e}"))?;
         let resolver = EnvResolver::new(&host, &RealFs);
-        let rules_dir = host
-            .home
-            .join("Library/Application Support/RustyClean/rules.d");
-        let registry = RuleRegistry::load_default(&resolver, Some(&rules_dir))
+        let dirs = AppDirs::for_host(&host);
+        let registry = RuleRegistry::load_default(&resolver, Some(&dirs.rules_dir))
             .map_err(|e| format!("rules: {e}"))?;
         let audit_dir = if let Some(jail) = guard.jail() {
             jail.join("rustyclean-audit")
         } else {
-            host.home.join("Library/Logs/RustyClean")
+            dirs.audit_dir
         };
         let settings_path = if let Some(jail) = guard.jail() {
             jail.join("rustyclean-settings.json")
         } else {
-            host.home
-                .join("Library/Application Support/RustyClean/settings.json")
+            dirs.settings_path
         };
         Ok(Self {
             host,
@@ -202,10 +242,15 @@ enum Message {
     RestoreFinished(Result<RestoreReport, String>),
     TogglePermanentOptIn(bool),
     ToggleDryRunDefault(bool),
+    #[allow(dead_code)]
     ToggleSoundEffects(bool),
+    #[allow(dead_code)]
     TestSound,
+    #[allow(dead_code)]
     ToggleShowMenubar(bool),
+    #[allow(dead_code)]
     ToggleLoginItem(bool),
+    #[allow(dead_code)]
     RelaunchMenubar,
     MenubarLaunchResult(Result<bool, String>),
     DismissToast(u64),
@@ -215,7 +260,10 @@ enum Message {
     Performance(PerfMsg),
     CloudPrivacy(CloudPrivacyMsg),
     Protect(ProtectMsg),
+    WindowResized(iced::Size),
     FrameTick,
+    #[cfg(target_os = "windows")]
+    TrayAction(crate::platform::TrayCommand),
 }
 
 struct App {
@@ -234,6 +282,7 @@ struct App {
     protect: ProtectState,
     pending_evict: Option<(PathBuf, PathBuf)>,
     pending_maint_task: Option<MaintenanceTaskId>,
+    pending_win_uninstall: Option<(String, String)>,
     apps_confirm_orphans: bool,
     smart_cancel: Option<CancellationToken>,
     cleanup_cancel: Option<CancellationToken>,
@@ -280,7 +329,7 @@ impl App {
             Err(_) => GuiSettings::default(),
         };
         let fda = match &ctx {
-            Ok(c) => FdaProbe::run(&c.host.home),
+            Ok(c) => probe_fda(&c.host.home),
             Err(_) => FdaProbe {
                 status: FdaStatus::Undetermined,
                 evidence: Vec::new(),
@@ -306,6 +355,7 @@ impl App {
             protect: ProtectState::new(home),
             pending_evict: None,
             pending_maint_task: None,
+            pending_win_uninstall: None,
             apps_confirm_orphans: false,
             smart_cancel: None,
             cleanup_cancel: None,
@@ -401,11 +451,16 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let mut subs =
+            vec![iced::window::resize_events().map(|(_, size)| Message::WindowResized(size))];
         if self.is_any_animating() {
-            iced::window::frames().map(|_| Message::FrameTick)
-        } else {
-            Subscription::none()
+            subs.push(iced::window::frames().map(|_| Message::FrameTick));
         }
+        #[cfg(target_os = "windows")]
+        {
+            subs.push(Subscription::run(windows_tray_stream));
+        }
+        Subscription::batch(subs)
     }
 
     fn module_state_mut(&mut self, section: NavSection) -> Option<&mut ModuleState> {
@@ -1136,9 +1191,7 @@ impl App {
                 Task::none()
             }
             PerfMsg::Refresh => {
-                let lsreg = resolve_lsregister();
-                self.performance.tasks =
-                    maintenance_catalog(lsreg.as_deref(), periodic_available());
+                self.performance.tasks = crate::platform::maintenance_tasks();
                 self.performance.pressure = Some(memory_pressure());
                 Task::none()
             }
@@ -1649,9 +1702,8 @@ impl App {
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            let roots = default_app_roots(&ctx.host.home);
                             let running = MacProcessInspector.running_bundle_ids();
-                            scan_installed_apps(&roots, &MacAppPlatform, &running, true)
+                            crate::platform::scan_apps(&ctx.host.home, &running)
                         })
                         .await
                         .unwrap_or_default()
@@ -1752,6 +1804,24 @@ impl App {
                 });
                 Task::none()
             }
+            AppsMsg::RequestWinUninstall(name, cmd) => {
+                self.pending_win_uninstall = Some((name, cmd));
+                self.apps_confirm_orphans = false;
+                self.confirm_modal = Some(ConfirmModal {
+                    module: NavSection::Applications,
+                    item_count: 1,
+                    allocated_bytes: 0,
+                    permanent_enabled: false,
+                });
+                Task::none()
+            }
+            AppsMsg::WinUninstallFinished(res) => {
+                match res {
+                    Ok(msg) => self.apps.status_note = Some(msg),
+                    Err(e) => self.apps.status_note = Some(format!("Uninstall failed: {e}")),
+                }
+                Task::none()
+            }
             AppsMsg::ScanOrphans => {
                 let Ok(ctx) = self.ctx.clone() else {
                     return Task::none();
@@ -1814,20 +1884,27 @@ impl App {
                 Task::none()
             }
             AppsMsg::CheckBrewOutdated => {
+                if self.apps.updater_checking || self.apps.upgrade_active {
+                    return Task::none();
+                }
                 let Ok(ctx) = self.ctx.clone() else {
                     return Task::none();
                 };
                 let greedy = self.apps.brew_greedy;
-                self.apps.status_note = Some("Checking Homebrew outdated packages…".into());
+                let mgr = if cfg!(target_os = "windows") {
+                    "winget"
+                } else {
+                    "Homebrew"
+                };
+                self.apps.updater_checking = true;
+                self.apps.status_note = Some(format!("Checking {mgr} outdated packages…"));
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let resolver = EnvResolver::new(&ctx.host, &RealFs);
-                            let prefix = resolver
-                                .get("BREW_PREFIX")
-                                .map(PathBuf::from)
-                                .ok_or_else(|| "Homebrew not found".to_string())?;
-                            brew_outdated(&prefix, greedy).map_err(|e| e.to_string())
+                            let prefix = resolver.get("BREW_PREFIX").map(PathBuf::from);
+                            crate::platform::check_app_updates(prefix.as_deref(), greedy)
+                                .map_err(|e| e.to_string())
                         })
                         .await
                         .map_err(|e| e.to_string())?
@@ -1836,48 +1913,118 @@ impl App {
                 )
             }
             AppsMsg::BrewLoaded(res) => {
+                self.apps.updater_checking = false;
+                let mgr = if cfg!(target_os = "windows") {
+                    "winget"
+                } else {
+                    "Homebrew"
+                };
                 match res {
                     Ok(rep) => {
-                        self.apps.status_note = Some(format!(
-                            "Homebrew check complete: {} outdated.",
-                            rep.total()
-                        ));
+                        self.apps.status_note =
+                            Some(format!("{mgr} check complete: {} outdated.", rep.total()));
                         self.apps.brew_outdated = Some(rep);
                     }
-                    Err(e) => self.apps.status_note = Some(format!("Homebrew check failed: {e}")),
+                    Err(e) => self.apps.status_note = Some(format!("{mgr} check failed: {e}")),
                 }
                 Task::none()
             }
             AppsMsg::UpgradeBrew(names) => {
+                if names.is_empty() || self.apps.upgrade_active {
+                    return Task::none();
+                }
                 let Ok(ctx) = self.ctx.clone() else {
                     return Task::none();
                 };
-                self.apps.status_note = Some(format!("Upgrading {}…", names.join(", ")));
-                Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.apps.upgrade_active = true;
+                self.apps.upgrade_current = names.first().cloned();
+                self.apps.upgrade_completed_count = 0;
+                self.apps.upgrade_total_count = names.len();
+                self.apps.upgrade_stages.clear();
+                for name in &names {
+                    self.apps
+                        .upgrade_stages
+                        .insert(name.clone(), UpgradeStage::Queued);
+                }
+                self.apps.upgrade_log_lines.clear();
+                self.apps.upgrade_cancel = Some(cancel.clone());
+                self.apps.status_note = Some(format!("Upgrading {} package(s)…", names.len()));
+
+                let stream = iced::stream::channel(
+                    64,
+                    move |mut output: iced::futures::channel::mpsc::Sender<UpgradeStreamEvent>| async move {
+                        let (tx, mut rx) = tokio::sync::mpsc::channel::<UpgradeStreamEvent>(128);
+                        let tx_ev = tx.clone();
+                        let handle = tokio::task::spawn_blocking(move || {
                             let resolver = EnvResolver::new(&ctx.host, &RealFs);
-                            let prefix = resolver
-                                .get("BREW_PREFIX")
-                                .map(PathBuf::from)
-                                .ok_or_else(|| "Homebrew not found".to_string())?;
-                            brew_upgrade(&prefix, &names).map_err(|e| e.to_string())
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?
+                            let prefix = resolver.get("BREW_PREFIX").map(PathBuf::from);
+                            let res = crate::platform::upgrade_app_packages_streaming(
+                                prefix.as_deref(),
+                                &names,
+                                &cancel,
+                                move |ev| {
+                                    let _ = tx_ev.try_send(ev);
+                                },
+                            )
+                            .map_err(|e| e.to_string());
+                            let _ = tx.blocking_send(UpgradeStreamEvent::Finished(res));
+                        });
+                        while let Some(ev) = rx.recv().await {
+                            let _ = output.send(ev).await;
+                        }
+                        let _ = handle.await;
                     },
-                    |res| Message::Apps(AppsMsg::BrewUpgraded(res)),
-                )
+                );
+                Task::run(stream, |ev| Message::Apps(AppsMsg::UpgradeStream(ev)))
             }
-            AppsMsg::BrewUpgraded(res) => {
-                match res {
-                    Ok(_) => {
-                        self.apps.status_note = Some("Homebrew upgrade completed.".into());
-                        return self.update_apps(AppsMsg::CheckBrewOutdated);
+            AppsMsg::UpgradeStream(ev) => match ev {
+                UpgradeStreamEvent::Started(id) => {
+                    self.apps.upgrade_current = Some(id);
+                    Task::none()
+                }
+                UpgradeStreamEvent::Stage(id, stage) => {
+                    if matches!(stage, UpgradeStage::Completed | UpgradeStage::Failed(_)) {
+                        self.apps.upgrade_completed_count = (self.apps.upgrade_completed_count + 1)
+                            .min(self.apps.upgrade_total_count);
                     }
-                    Err(e) => {
-                        self.apps.status_note = Some(format!("Homebrew upgrade failed: {e}"));
+                    self.apps.upgrade_stages.insert(id, stage);
+                    Task::none()
+                }
+                UpgradeStreamEvent::LogLine(line) => {
+                    self.apps.upgrade_log_lines.push_back(line);
+                    while self.apps.upgrade_log_lines.len() > 60 {
+                        self.apps.upgrade_log_lines.pop_front();
                     }
+                    Task::none()
+                }
+                UpgradeStreamEvent::Finished(res) => {
+                    self.apps.upgrade_active = false;
+                    self.apps.upgrade_current = None;
+                    self.apps.upgrade_cancel = None;
+                    match res {
+                        Ok(msg) => {
+                            self.apps.status_note = Some(msg);
+                            return self.update_apps(AppsMsg::CheckBrewOutdated);
+                        }
+                        Err(e) => {
+                            self.apps.status_note = Some(e);
+                        }
+                    }
+                    Task::none()
+                }
+            },
+            AppsMsg::ToggleUpgradeLog => {
+                self.apps.upgrade_log_expanded = !self.apps.upgrade_log_expanded;
+                Task::none()
+            }
+            AppsMsg::CancelUpgradeQueue => {
+                if let Some(flag) = &self.apps.upgrade_cancel {
+                    flag.store(true, Ordering::Relaxed);
+                    self.apps.status_note = Some(
+                        "Cancelling remaining queued upgrades after the active package finishes…"
+                            .into(),
+                    );
                 }
                 Task::none()
             }
@@ -1926,6 +2073,12 @@ impl App {
             AppsMsg::OpenUrl(url) => {
                 if let Err(e) = open_external_url(&url) {
                     self.apps.status_note = Some(format!("Failed to open URL: {e}"));
+                }
+                Task::none()
+            }
+            AppsMsg::RevealPath(path) => {
+                if let Err(e) = reveal_in_finder(&path) {
+                    self.apps.status_note = Some(format!("Failed to reveal path: {e}"));
                 }
                 Task::none()
             }
@@ -2098,7 +2251,7 @@ impl App {
                             }
                         });
                         let handle = tokio::task::spawn_blocking(move || {
-                            let volume = VolumeCapacity::for_path(&path).ok();
+                            let volume = volume_capacity_for_path(&path).ok();
                             let tree = SpaceTree::scan(
                                 &path,
                                 DEFAULT_TOP_K,
@@ -2163,6 +2316,12 @@ impl App {
                 self.space_lens.recompute_layouts();
                 Task::none()
             }
+            SpaceMsg::VolumeRefreshed(volume) => {
+                if volume.is_some() {
+                    self.space_lens.volume = volume;
+                }
+                Task::none()
+            }
             SpaceMsg::FocusNode(nid) => {
                 self.space_lens.focus(nid);
                 Task::none()
@@ -2186,8 +2345,8 @@ impl App {
             SpaceMsg::ZoomStep(factor) => {
                 self.space_lens.zoom_at(
                     factor,
-                    crate::space_lens_view::CHART_WIDTH * 0.5,
-                    crate::space_lens_view::CHART_HEIGHT * 0.5,
+                    self.space_lens.canvas_size.width * 0.5,
+                    self.space_lens.canvas_size.height * 0.5,
                 );
                 Task::none()
             }
@@ -2211,25 +2370,36 @@ impl App {
             }
             SpaceMsg::RevealInFinder(path) => {
                 if let Err(e) = reveal_in_finder(&path) {
-                    self.space_lens.status_note = Some(format!("Reveal in Finder failed: {e}"));
+                    let fm = if cfg!(target_os = "windows") {
+                        "Explorer"
+                    } else {
+                        "Finder"
+                    };
+                    self.space_lens.status_is_error = true;
+                    self.space_lens.status_note = Some(format!("Reveal in {fm} failed: {e}"));
                 }
                 Task::none()
             }
             SpaceMsg::AddToBasket(nid) => {
-                self.space_lens.add_node_to_basket(nid);
+                if !self.space_lens.cleaning {
+                    self.space_lens.add_node_to_basket(nid);
+                }
                 Task::none()
             }
             SpaceMsg::ClearBasket => {
-                self.space_lens.basket.clear();
+                if !self.space_lens.cleaning {
+                    self.space_lens.basket.clear();
+                }
                 Task::none()
             }
             SpaceMsg::ReviewBasket => {
-                if self.space_lens.basket.is_empty() {
+                if self.space_lens.basket.is_empty() || self.space_lens.cleaning {
                     return Task::none();
                 }
                 if self.dry_run_default {
-                    return self.execute_space_basket_task(true);
+                    return self.execute_space_basket_task(true, false);
                 }
+                self.modal_bypass_trash = false;
                 self.confirm_modal = Some(ConfirmModal {
                     module: NavSection::SpaceLens,
                     item_count: self.space_lens.basket.len(),
@@ -2241,51 +2411,84 @@ impl App {
         }
     }
 
-    fn execute_space_basket_task(&mut self, dry_run: bool) -> Task<Message> {
+    fn execute_space_basket_task(&mut self, dry_run: bool, bypass_trash: bool) -> Task<Message> {
         let Ok(ctx) = self.ctx.clone() else {
             return Task::none();
         };
         let candidates: Vec<Candidate> = self.space_lens.basket.values().cloned().collect();
+        let total_items = candidates.len() as u64;
+        let first_path = candidates.first().map(|c| c.path.clone());
         let basket_root = self.space_lens.root.clone();
-        let allow_permanent = self.allow_permanent_session;
+        let allow_permanent = self.allow_permanent_session || bypass_trash;
+        let force_permanent = bypass_trash && !dry_run;
+        let phase = if dry_run {
+            "Simulating (dry-run)…"
+        } else if force_permanent {
+            "Deleting permanently…"
+        } else if cfg!(target_os = "windows") {
+            "Moving to Recycle Bin…"
+        } else {
+            "Moving to Trash…"
+        };
 
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let mut roots = HashMap::new();
-                    roots.insert(RuleId("space_lens.basket".into()), vec![basket_root]);
-                    let plan = CleanupPlan::new(candidates, |_| true);
-                    let outcome = plan.approve(&ctx.guard, &roots);
-                    let rejected = outcome.rejected.len();
-                    let audit = if dry_run {
-                        None
-                    } else {
-                        Some(
-                            AuditLog::open(&ctx.audit_dir)
-                                .map_err(|e| format!("audit log: {e}"))?,
+        self.space_lens.cleaning = true;
+        self.space_lens.clean_permanent = force_permanent;
+        self.space_lens.clean_completed = 0;
+        self.space_lens.clean_total = total_items;
+        self.space_lens.clean_phase = phase.to_string();
+        self.space_lens.clean_current_path = first_path;
+        self.space_lens.status_note = None;
+        self.space_lens.status_is_error = false;
+
+        let stream = iced::stream::channel(
+            64,
+            move |mut output: iced::futures::channel::mpsc::Sender<ExecStreamEvent>| async move {
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<ExecStreamEvent>(64);
+                let tx_prog = tx.clone();
+                let handle = tokio::task::spawn_blocking(move || {
+                    let res = (|| -> Result<(ExecReport, usize), String> {
+                        let mut roots = HashMap::new();
+                        roots.insert(RuleId("space_lens.basket".into()), vec![basket_root]);
+                        let plan = CleanupPlan::new(candidates, |_| true);
+                        let outcome = plan.approve(&ctx.guard, &roots);
+                        let rejected = outcome.rejected.len();
+                        let audit = if dry_run {
+                            None
+                        } else {
+                            Some(
+                                AuditLog::open(&ctx.audit_dir)
+                                    .map_err(|e| format!("audit log: {e}"))?,
+                            )
+                        };
+                        let report = execute_plan_with_progress(
+                            outcome.approved,
+                            ExecOptions {
+                                dry_run,
+                                allow_permanent,
+                                force_permanent,
+                            },
+                            &MacTrasher,
+                            &SafePermanentDeleter,
+                            &MacProcessInspector,
+                            audit.as_ref(),
+                            &CancellationToken::new(),
+                            move |prog| {
+                                let _ = tx_prog.try_send(ExecStreamEvent::Progress(prog));
+                            },
                         )
-                    };
-                    let report = execute_plan(
-                        outcome.approved,
-                        ExecOptions {
-                            dry_run,
-                            allow_permanent,
-                            force_permanent: false,
-                        },
-                        &MacTrasher,
-                        &SafePermanentDeleter,
-                        &MacProcessInspector,
-                        audit.as_ref(),
-                        &CancellationToken::new(),
-                    )
-                    .map_err(|e| format!("execute: {e}"))?;
-                    Ok((report, rejected))
-                })
-                .await
-                .map_err(|e| e.to_string())?
+                        .map_err(|e| format!("execute: {e}"))?;
+                        Ok((report, rejected))
+                    })();
+                    let _ = tx.blocking_send(ExecStreamEvent::Finished(res));
+                });
+
+                while let Some(ev) = rx.recv().await {
+                    let _ = output.send(ev).await;
+                }
+                let _ = handle.await;
             },
-            |res| Message::CleanFinished(NavSection::SpaceLens, res),
-        )
+        );
+        Task::run(stream, |ev| Message::ExecStream(NavSection::SpaceLens, ev))
     }
 
     fn execute_cleanup_task(
@@ -2405,6 +2608,12 @@ impl App {
                 }
                 if section == NavSection::Performance && self.performance.tasks.is_empty() {
                     return self.update_performance(PerfMsg::Refresh);
+                }
+                if section == NavSection::Applications
+                    && self.apps.apps.is_empty()
+                    && !self.apps.loading
+                {
+                    return self.update_apps(AppsMsg::ScanApps);
                 }
                 Task::none()
             }
@@ -2541,15 +2750,32 @@ impl App {
             Message::DismissConfirm => {
                 self.confirm_modal = None;
                 self.modal_bypass_trash = false;
+                self.pending_win_uninstall = None;
                 Task::none()
             }
             Message::ConfirmClean => {
                 let bypass_trash = std::mem::take(&mut self.modal_bypass_trash);
                 if let Some(modal) = self.confirm_modal.take() {
                     if modal.module == NavSection::SpaceLens {
-                        return self.execute_space_basket_task(false);
+                        return self.execute_space_basket_task(false, bypass_trash);
                     }
                     if modal.module == NavSection::Applications {
+                        if let Some((app_name, cmd)) = self.pending_win_uninstall.take() {
+                            return Task::perform(
+                                async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::platform::launch_uninstaller(&cmd)
+                                            .map_err(|e| e.to_string())?;
+                                        Ok(format!(
+                                            "Launched uninstaller for {app_name}. Click Scan Apps after uninstall completes."
+                                        ))
+                                    })
+                                    .await
+                                    .map_err(|e| e.to_string())?
+                                },
+                                |res| Message::Apps(AppsMsg::WinUninstallFinished(res)),
+                            );
+                        }
                         return self.execute_apps_trash_task(self.apps_confirm_orphans, false);
                     }
                     if modal.module == NavSection::MyClutter {
@@ -2591,6 +2817,17 @@ impl App {
             }
             Message::ExecStream(section, ev) => match ev {
                 ExecStreamEvent::Progress(prog) => {
+                    if section == NavSection::SpaceLens {
+                        self.space_lens.clean_completed = prog.completed_items;
+                        self.space_lens.clean_total = prog.total_items;
+                        if prog.current_path.is_some() {
+                            self.space_lens.clean_current_path = prog.current_path;
+                        }
+                        if !prog.current_phase.is_empty() {
+                            self.space_lens.clean_phase = prog.current_phase;
+                        }
+                        return Task::none();
+                    }
                     if let Some(ModuleState::Executing {
                         completed_items,
                         total_items,
@@ -2681,24 +2918,95 @@ impl App {
                     return self.load_audit_task();
                 }
                 if section == NavSection::SpaceLens {
+                    self.space_lens.cleaning = false;
+                    self.space_lens.clean_current_path = None;
+                    let mut should_refresh_volume = false;
                     match res {
                         Ok((report, rejected)) => {
-                            self.space_lens.basket.clear();
-                            self.space_lens.status_note = Some(format!(
-                                "Basket cleaned (session {}): {} trashed, {} skipped, {} failed, {} guard-rejected.",
-                                report.session_id,
-                                report.succeeded,
-                                report.skipped,
-                                report.failed,
-                                rejected
-                            ));
+                            let succeeded_paths: Vec<PathBuf> = report
+                                .records
+                                .iter()
+                                .filter(|r| r.result == AuditResult::Success && !r.dry_run)
+                                .map(|r| r.path.clone())
+                                .collect();
+                            if !succeeded_paths.is_empty() {
+                                self.space_lens.prune_deleted_paths(&succeeded_paths);
+                                should_refresh_volume = true;
+                            }
+                            let failed_details: Vec<String> = report
+                                .records
+                                .iter()
+                                .filter(|r| r.result == AuditResult::Failed)
+                                .map(|r| {
+                                    let name = r
+                                        .path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| r.path.display().to_string());
+                                    let reason = r.error.as_deref().unwrap_or("unknown I/O error");
+                                    format!("{name}: {reason}")
+                                })
+                                .collect();
+                            let verb = if self.space_lens.clean_permanent {
+                                "deleted"
+                            } else if cfg!(target_os = "windows") {
+                                "recycled"
+                            } else {
+                                "trashed"
+                            };
+                            if report.failed == 0 {
+                                self.space_lens.basket.clear();
+                                self.space_lens.status_is_error = false;
+                                self.space_lens.status_note = Some(format!(
+                                    "Basket cleaned (session {}): {} {verb}, {} skipped, 0 failed, {} guard-rejected.",
+                                    report.session_id, report.succeeded, report.skipped, rejected
+                                ));
+                            } else {
+                                // Remove succeeded items from basket while keeping failed ones so user can retry (e.g. with Permanent Deletion).
+                                for rec in &report.records {
+                                    if rec.result == AuditResult::Success {
+                                        self.space_lens.basket.remove(&rec.path);
+                                    }
+                                }
+                                self.space_lens.status_is_error = true;
+                                let summary = if failed_details.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" — {}", failed_details.join("; "))
+                                };
+                                self.space_lens.status_note = Some(format!(
+                                    "Basket cleanup finished (session {}): {} {verb}, {} skipped, {} failed, {} guard-rejected{summary}",
+                                    report.session_id,
+                                    report.succeeded,
+                                    report.skipped,
+                                    report.failed,
+                                    rejected
+                                ));
+                            }
                         }
                         Err(e) => {
+                            self.space_lens.status_is_error = true;
                             self.space_lens.status_note =
                                 Some(format!("Basket cleanup failed: {e}"));
                         }
                     }
-                    return self.load_audit_task();
+                    let audit_task = self.load_audit_task();
+                    if should_refresh_volume {
+                        let root = self.space_lens.root.clone();
+                        let vol_task = Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    volume_capacity_for_path(&root).ok()
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            },
+                            |vol| Message::SpaceLens(SpaceMsg::VolumeRefreshed(vol)),
+                        );
+                        return Task::batch([audit_task, vol_task]);
+                    }
+                    return audit_task;
                 }
                 let toast_task = match &res {
                     Ok((report, _)) => {
@@ -2756,7 +3064,7 @@ impl App {
                 let home = ctx.host.home.clone();
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || FdaProbe::run(&home))
+                        tokio::task::spawn_blocking(move || probe_fda(&home))
                             .await
                             .unwrap_or(FdaProbe {
                                 status: FdaStatus::Undetermined,
@@ -2955,6 +3263,35 @@ impl App {
             Message::Performance(msg) => self.update_performance(msg),
             Message::CloudPrivacy(msg) => self.update_cloud_privacy(msg),
             Message::Protect(msg) => self.update_protect(msg),
+            Message::WindowResized(size) => {
+                // Sidebar (248) + main padding (48) + Space Lens side panel (356) + gaps/borders (~34).
+                let chart_w = (size.width - 686.0).max(360.0);
+                // Top bar + volume header + breadcrumbs + chart toolbar + spacing (~260).
+                let chart_h = (size.height - 260.0).max(280.0);
+                self.space_lens
+                    .set_viewport_size(iced::Size::new(chart_w, chart_h));
+                Task::none()
+            }
+            #[cfg(target_os = "windows")]
+            Message::TrayAction(cmd) => match cmd {
+                crate::platform::TrayCommand::Open => iced::window::oldest().and_then(|id| {
+                    Task::batch([
+                        iced::window::minimize(id, false),
+                        iced::window::gain_focus(id),
+                    ])
+                }),
+                crate::platform::TrayCommand::QuickSmartCare => {
+                    self.nav = NavSection::SmartCare;
+                    let focus = iced::window::oldest().and_then(|id| {
+                        Task::batch([
+                            iced::window::minimize(id, false),
+                            iced::window::gain_focus(id),
+                        ])
+                    });
+                    Task::batch([focus, Task::done(Message::StartScan(NavSection::SmartCare))])
+                }
+                crate::platform::TrayCommand::Quit => iced::exit(),
+            },
             Message::FrameTick => {
                 if self.is_any_scanning() {
                     self.ring_phase = (self.ring_phase + 0.08) % std::f32::consts::TAU;
@@ -3748,7 +4085,7 @@ impl App {
 
         let groups = build_review_groups(&review.candidates, &review.filter, review.sort);
 
-        let mut list = column![].spacing(8);
+        let mut list = column![].spacing(8).padding(SCROLL_CONTENT_PAD);
         for err in &review.section_errors {
             list = list.push(
                 container(
@@ -3994,7 +4331,7 @@ impl App {
         ]
         .align_y(Alignment::Center);
 
-        let mut list = column![].spacing(10);
+        let mut list = column![].spacing(10).padding(SCROLL_CONTENT_PAD);
         if let Some(status) = &self.audit_status {
             list = list.push(
                 container(text(status).size(13).color(palette::ACCENT_SMART))
@@ -4076,7 +4413,11 @@ impl App {
                 divider(),
                 row![
                     column![
-                        text("Default Action: Move to macOS Trash")
+                        text(if cfg!(target_os = "windows") {
+                            "Default Action: Move to Windows Recycle Bin"
+                        } else {
+                            "Default Action: Move to macOS Trash"
+                        })
                             .size(14)
                             .color(palette::TEXT_PRIMARY),
                         text("All Trash actions record their resultingItemURL in the audit log so sessions can be restored.")
@@ -4111,93 +4452,129 @@ impl App {
         .width(Length::Fill)
         .style(card_style);
 
-        let sound_card = container(
-            column![
-                text("Feedback & Native Sound Effects")
-                    .size(18)
-                    .color(palette::TEXT_PRIMARY),
+        #[allow(unused_mut)]
+        let mut cards = column![card].spacing(14).padding(SCROLL_CONTENT_PAD);
+
+        #[cfg(target_os = "macos")]
+        {
+            let sound_card = container(
+                column![
+                    text("Feedback & Native Sound Effects")
+                        .size(18)
+                        .color(palette::TEXT_PRIMARY),
+                    divider(),
+                    row![
+                        checkbox(self.settings.sound_effects)
+                            .label("Play native macOS sound effects on scan/clean completion and errors")
+                            .on_toggle(Message::ToggleSoundEffects),
+                        container(text("")).width(Length::Fill),
+                        button(text("Test Sound").size(12))
+                            .padding([6, 12])
+                            .style(secondary_button_style)
+                            .on_press(Message::TestSound),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    text("Uses built-in AppKit NSSound cues (Glass, Hero, Basso) — zero bundled audio assets, persisted to settings.json.")
+                        .size(12)
+                        .font(FONT_MONO)
+                        .color(palette::TEXT_SECONDARY),
+                ]
+                .spacing(12),
+            )
+            .padding(20)
+            .width(Length::Fill)
+            .style(card_style);
+
+            let (login_label, login_color) = match self.login_item_state {
+                LoginItemStatus::Enabled => ("✓ Enabled", palette::RISK_SAFE),
+                LoginItemStatus::RequiresApproval => ("! Needs Approval", palette::RISK_REVIEW),
+                LoginItemStatus::NotFound => ("Not Installed", palette::TEXT_SECONDARY),
+                LoginItemStatus::NotRegistered => ("Not Registered", palette::TEXT_SECONDARY),
+            };
+            let mut menubar_col = column![
+                row![
+                    text("Menu Bar Monitor")
+                        .size(18)
+                        .color(palette::TEXT_PRIMARY)
+                        .width(Length::Fill),
+                    container(text(login_label).size(11).font(FONT_MONO))
+                        .padding([2, 8])
+                        .style(badge_style(login_color)),
+                ]
+                .align_y(Alignment::Center),
                 divider(),
                 row![
-                    checkbox(self.settings.sound_effects)
-                        .label("Play native macOS sound effects on scan/clean completion and errors")
-                        .on_toggle(Message::ToggleSoundEffects),
+                    checkbox(self.settings.show_menubar)
+                        .label("Show Menu Bar Monitor (auto-launch when RustyClean starts)")
+                        .on_toggle(Message::ToggleShowMenubar),
                     container(text("")).width(Length::Fill),
-                    button(text("Test Sound").size(12))
+                    button(text("Re-launch Menu Bar").size(12))
                         .padding([6, 12])
                         .style(secondary_button_style)
-                        .on_press(Message::TestSound),
+                        .on_press(Message::RelaunchMenubar),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
-                text("Uses built-in AppKit NSSound cues (Glass, Hero, Basso) — zero bundled audio assets, persisted to settings.json.")
+                checkbox(self.settings.launch_menubar_at_login)
+                    .label("Launch Menu Bar at Login (SMAppService Login Item)")
+                    .on_toggle(Message::ToggleLoginItem),
+                text("Launches Contents/Library/LoginItems/RustyClean Menu.app automatically. Install RustyClean.app in /Applications for Login Item registration.")
                     .size(12)
                     .font(FONT_MONO)
                     .color(palette::TEXT_SECONDARY),
             ]
-            .spacing(12),
-        )
-        .padding(20)
-        .width(Length::Fill)
-        .style(card_style);
+            .spacing(12);
+            if let Some(note) = &self.menubar_note {
+                menubar_col = menubar_col.push(
+                    text(note)
+                        .size(12)
+                        .font(FONT_MONO)
+                        .color(palette::ACCENT_HOVER),
+                );
+            }
+            let menubar_card = container(menubar_col)
+                .padding(20)
+                .width(Length::Fill)
+                .style(card_style);
 
-        let (login_label, login_color) = match self.login_item_state {
-            LoginItemStatus::Enabled => ("✓ Enabled", palette::RISK_SAFE),
-            LoginItemStatus::RequiresApproval => ("! Needs Approval", palette::RISK_REVIEW),
-            LoginItemStatus::NotFound => ("Not Installed", palette::TEXT_SECONDARY),
-            LoginItemStatus::NotRegistered => ("Not Registered", palette::TEXT_SECONDARY),
-        };
-        let mut menubar_col = column![
-            row![
-                text("Menu Bar Monitor")
-                    .size(18)
-                    .color(palette::TEXT_PRIMARY)
-                    .width(Length::Fill),
-                container(text(login_label).size(11).font(FONT_MONO))
-                    .padding([2, 8])
-                    .style(badge_style(login_color)),
-            ]
-            .align_y(Alignment::Center),
-            divider(),
-            row![
-                checkbox(self.settings.show_menubar)
-                    .label("Show Menu Bar Monitor (auto-launch when RustyClean starts)")
-                    .on_toggle(Message::ToggleShowMenubar),
-                container(text("")).width(Length::Fill),
-                button(text("Re-launch Menu Bar").size(12))
-                    .padding([6, 12])
-                    .style(secondary_button_style)
-                    .on_press(Message::RelaunchMenubar),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            checkbox(self.settings.launch_menubar_at_login)
-                .label("Launch Menu Bar at Login (SMAppService Login Item)")
-                .on_toggle(Message::ToggleLoginItem),
-            text("Launches Contents/Library/LoginItems/RustyClean Menu.app automatically. Install RustyClean.app in /Applications for Login Item registration.")
-                .size(12)
-                .font(FONT_MONO)
-                .color(palette::TEXT_SECONDARY),
-        ]
-        .spacing(12);
-        if let Some(note) = &self.menubar_note {
-            menubar_col = menubar_col.push(
-                text(note)
-                    .size(12)
-                    .font(FONT_MONO)
-                    .color(palette::ACCENT_HOVER),
-            );
+            cards = cards.push(sound_card).push(menubar_card);
         }
-        let menubar_card = container(menubar_col)
+
+        #[cfg(target_os = "windows")]
+        {
+            let tray_card = container(
+                column![
+                    row![
+                        text("Windows System Tray")
+                            .size(18)
+                            .color(palette::TEXT_PRIMARY)
+                            .width(Length::Fill),
+                        container(text("✓ Active").size(11).font(FONT_MONO))
+                            .padding([2, 8])
+                            .style(badge_style(palette::RISK_SAFE)),
+                    ]
+                    .align_y(Alignment::Center),
+                    divider(),
+                    text("RustyClean Tray runs in the Windows notification area alongside the GUI for quick CPU/RAM status, Smart Care launch, and clean exit.")
+                        .size(12)
+                        .color(palette::TEXT_SECONDARY),
+                ]
+                .spacing(12),
+            )
             .padding(20)
             .width(Length::Fill)
             .style(card_style);
+
+            cards = cards.push(tray_card);
+        }
 
         column![
             text("Settings").size(26).color(palette::TEXT_PRIMARY),
             text("100% offline, zero telemetry, safety-first defaults.")
                 .size(14)
                 .color(palette::TEXT_MUTED),
-            scrollable(column![card, sound_card, menubar_card].spacing(14)).height(Length::Fill),
+            scrollable(cards).height(Length::Fill),
         ]
         .spacing(14)
         .width(Length::Fill)
@@ -4206,15 +4583,96 @@ impl App {
     }
 
     fn view_confirm_modal(&self, modal: &ConfirmModal) -> Element<'_, Message> {
-        let supports_bypass = matches!(modal.module, NavSection::SmartCare | NavSection::Cleanup);
+        if modal.module == NavSection::Applications
+            && let Some((app_name, cmd)) = &self.pending_win_uninstall
+        {
+            let card = container(
+                column![
+                    text("Confirm Application Uninstall")
+                        .size(20)
+                        .color(palette::TEXT_PRIMARY),
+                    text(format!(
+                        "Launch the registered Windows uninstaller for {app_name}?"
+                    ))
+                    .size(14)
+                    .color(palette::TEXT_PRIMARY),
+                    container(
+                        text(cmd)
+                            .size(11)
+                            .font(FONT_MONO)
+                            .color(palette::TEXT_SECONDARY)
+                    )
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(mono_chip_style),
+                    text("This opens the application's own interactive uninstaller so you can review and confirm every step.")
+                        .size(12)
+                        .color(palette::TEXT_MUTED),
+                    row![
+                        button(text("Cancel").size(14))
+                            .padding([8, 18])
+                            .style(secondary_button_style)
+                            .on_press(Message::DismissConfirm),
+                        button(text("Launch Uninstaller").size(14))
+                            .padding([8, 18])
+                            .style(danger_button_style)
+                            .on_press(Message::ConfirmClean),
+                    ]
+                    .spacing(12),
+                ]
+                .spacing(12)
+                .max_width(500),
+            )
+            .width(Length::Fixed(480.0))
+            .padding(24)
+            .style(modal_card_style);
+
+            return container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(|_theme| container::Style {
+                    background: Some(iced::Background::Color(iced::Color::from_rgba(
+                        0.0, 0.0, 0.0, 0.60,
+                    ))),
+                    ..container::Style::default()
+                })
+                .into();
+        }
+
+        let supports_bypass = matches!(
+            modal.module,
+            NavSection::SmartCare | NavSection::Cleanup | NavSection::SpaceLens
+        );
         let bypass = supports_bypass && self.modal_bypass_trash;
 
-        let mode_note = if bypass {
-            "Selected items will be permanently removed via SafePermanentDeleter (openat/unlinkat, never following symlinks) and logged as `delete`."
-        } else if modal.permanent_enabled {
-            "Items with Trash action move to macOS Trash; `delete`-action items will be permanently removed."
+        let trash_full = if cfg!(target_os = "windows") {
+            "Windows Recycle Bin"
         } else {
-            "Selected items will be moved to macOS Trash and recorded in the Audit Log for restore."
+            "macOS Trash"
+        };
+        let trash_short = if cfg!(target_os = "windows") {
+            "Recycle Bin"
+        } else {
+            "Trash"
+        };
+        let deleter_note = if cfg!(target_os = "windows") {
+            "Selected items will be permanently removed via SafePermanentDeleter (never following symlinks or junctions) and logged as `delete`."
+        } else {
+            "Selected items will be permanently removed via SafePermanentDeleter (openat/unlinkat, never following symlinks) and logged as `delete`."
+        };
+
+        let mode_note = if bypass {
+            deleter_note.to_string()
+        } else if modal.permanent_enabled {
+            format!(
+                "Items with Trash action move to {trash_full}; `delete`-action items will be permanently removed."
+            )
+        } else {
+            format!(
+                "Selected items will be moved to {trash_full} and recorded in the Audit Log for restore."
+            )
         };
 
         let mut col = column![
@@ -4245,15 +4703,17 @@ impl App {
         if supports_bypass {
             col = col.push(divider()).push(
                 checkbox(self.modal_bypass_trash)
-                    .label("Delete permanently (bypass Trash)")
+                    .label(format!("Delete permanently (bypass {trash_short})"))
                     .on_toggle(Message::ToggleModalPermanent),
             );
             if bypass {
                 col = col.push(
                     container(
-                        text("▲ Permanent deletion cannot be undone and cannot be restored from Trash or the Audit Log.")
-                            .size(12)
-                            .color(palette::RISK_HIGH),
+                        text(format!(
+                            "▲ Permanent deletion cannot be undone and cannot be restored from {trash_short} or the Audit Log."
+                        ))
+                        .size(12)
+                        .color(palette::RISK_HIGH),
                     )
                     .padding(10)
                     .width(Length::Fill)
@@ -4279,7 +4739,7 @@ impl App {
                 .style(danger_button_style)
                 .on_press(Message::ConfirmClean)
         } else {
-            button(text("Confirm & Move to Trash").size(14))
+            button(text(format!("Confirm & Move to {trash_short}")).size(14))
                 .padding([8, 18])
                 .style(primary_button_style(palette::RISK_SAFE))
                 .on_press(Message::ConfirmClean)

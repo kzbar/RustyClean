@@ -10,7 +10,7 @@ use iced::widget::canvas::{self, Geometry, Path as CanvasPath, Stroke, Text};
 use iced::widget::{container, text, tooltip};
 use iced::{Color, Element, Length, Point, Radians, Rectangle, Renderer, Theme};
 
-use crate::theme::{FONT_MONO, badge_style, palette, tooltip_style};
+use crate::theme::{FONT_MONO, badge_style, card_style, palette, tooltip_style};
 
 /// Cubic ease-out curve mapping linear progress `t ∈ [0, 1]` to smooth deceleration.
 pub fn ease_out_cubic(t: f32) -> f32 {
@@ -18,17 +18,23 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Formats `path` compactly: replaces `/Users/<user>/` (or active `$HOME`) with `~/`
+/// Formats `path` compactly: replaces `$HOME` / `%USERPROFILE%` (or `/Users/<user>/`) with `~/`
 /// and applies clean middle truncation when longer than `max_chars`.
 pub fn format_compact_path(path: &Path, max_chars: usize) -> String {
     let raw = path.display().to_string();
-    let display = if let Some(home) = std::env::var_os("HOME")
+    let home_env = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let sep = if cfg!(target_os = "windows") {
+        '\\'
+    } else {
+        '/'
+    };
+    let display = if let Some(home) = home_env
         && let Ok(rel) = path.strip_prefix(Path::new(&home))
     {
         if rel.as_os_str().is_empty() {
             "~".to_string()
         } else {
-            format!("~/{}", rel.display())
+            format!("~{sep}{}", rel.display())
         }
     } else if let Some(rest) = raw.strip_prefix("/Users/") {
         if let Some((_, tail)) = rest.split_once('/') {
@@ -345,4 +351,44 @@ pub fn divider<'a, Message: 'a>() -> Element<'a, Message> {
             ..container::Style::default()
         })
         .into()
+}
+
+/// Heuristic for classifying a status string as an error when a view stores a single `Option<String>`.
+pub fn looks_like_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.starts_with("error")
+        || lower.contains("failed")
+        || lower.contains("not supported")
+        || lower.contains("access denied")
+        || lower.contains("not installed")
+}
+
+/// Unified status/error banner matching Space Lens's red/blue surface treatment.
+pub fn status_banner<'a, Message: 'a>(msg: &'a str, is_error: bool) -> Element<'a, Message> {
+    let color = if is_error {
+        palette::RISK_HIGH
+    } else {
+        palette::ACCENT_SMART
+    };
+    let box_el = container(text(msg).size(12).color(color))
+        .padding([8, 12])
+        .width(Length::Fill);
+    if is_error {
+        box_el
+            .style(|_theme| container::Style {
+                background: Some(iced::Background::Color(Color {
+                    a: 0.14,
+                    ..palette::RISK_HIGH
+                })),
+                border: iced::Border {
+                    color: palette::RISK_HIGH,
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..container::Style::default()
+            })
+            .into()
+    } else {
+        box_el.style(card_style).into()
+    }
 }

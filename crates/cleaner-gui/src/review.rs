@@ -40,7 +40,12 @@ pub fn friendly_rule_name(rule_id: &str) -> String {
         "sys.user_logs" => "User Logs (≥ 7d)".into(),
         "sys.system_logs" => "System Logs (≥ 7d)".into(),
         "sys.mail_downloads" => "Mail Downloads".into(),
-        "sys.trash" | "sys.user_trash" => "macOS Trash".into(),
+        "sys.trash" | "sys.user_trash" => if cfg!(target_os = "windows") {
+            "Windows Recycle Bin"
+        } else {
+            "macOS Trash"
+        }
+        .into(),
         "dev.xcode.derived_data" => "Xcode DerivedData".into(),
         "dev.xcode.archives" => "Xcode Archives".into(),
         "dev.xcode.device_support" => "iOS DeviceSupport".into(),

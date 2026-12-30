@@ -13,8 +13,8 @@ use iced::{Alignment, Element, Length};
 use tokio_util::sync::CancellationToken;
 
 use crate::theme::{
-    FONT_MONO, badge_style, banner_warn_style, card_style, danger_button_style, palette,
-    primary_button_style, secondary_button_style, tab_button_style,
+    FONT_MONO, SCROLL_CONTENT_PAD, badge_style, banner_warn_style, card_style, danger_button_style,
+    palette, primary_button_style, secondary_button_style, tab_button_style,
 };
 use crate::widgets::{divider, format_compact_path, path_tooltip};
 
@@ -186,12 +186,15 @@ impl ClutterState {
         &'a self,
         map_msg: impl Fn(ClutterMsg) -> M + Copy + 'a,
     ) -> Element<'a, M> {
+        let subtitle = if cfg!(target_os = "windows") {
+            "Exact duplicates (3-stage blake3), similar photos (perceptual hash + BK-tree), and large/old files."
+        } else {
+            "Exact duplicates (3-stage blake3), similar photos (ImageIO + BK-tree), and large/old files."
+        };
         let header = row![
             column![
                 text("My Clutter").size(26).color(palette::TEXT_PRIMARY),
-                text("Exact duplicates (3-stage blake3), similar photos (ImageIO + BK-tree), and large/old files.")
-                    .size(13)
-                    .color(palette::TEXT_MUTED),
+                text(subtitle).size(13).color(palette::TEXT_MUTED),
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -392,10 +395,15 @@ impl ClutterState {
             .push(container(text("")).width(Length::Fill));
 
         if sel_count > 0 {
+            let clean_verb = if cfg!(target_os = "windows") {
+                "Recycle Selected"
+            } else {
+                "Trash Selected"
+            };
             bar = bar.push(
                 button(
                     text(format!(
-                        "Trash Selected ({sel_count} • {})",
+                        "{clean_verb} ({sel_count} • {})",
                         ByteSize::b(sel_bytes)
                     ))
                     .size(12),
@@ -406,7 +414,7 @@ impl ClutterState {
             );
         }
 
-        let mut list = column![].spacing(10);
+        let mut list = column![].spacing(10).padding(SCROLL_CONTENT_PAD);
         if self.scanning {
             list = list.push(self.view_scanning_card(map_msg));
         } else if let Some(rep) = &self.duplicates {
@@ -557,10 +565,15 @@ impl ClutterState {
         .align_y(Alignment::Center);
 
         if sel_count > 0 {
+            let clean_verb = if cfg!(target_os = "windows") {
+                "Recycle Selected"
+            } else {
+                "Trash Selected"
+            };
             bar = bar.push(
                 button(
                     text(format!(
-                        "Trash Selected ({sel_count} • {})",
+                        "{clean_verb} ({sel_count} • {})",
                         ByteSize::b(sel_bytes)
                     ))
                     .size(12),
@@ -571,18 +584,20 @@ impl ClutterState {
             );
         }
 
-        let mut list = column![].spacing(10);
-        // Always show Photos.app safety notice when scanning photos.
-        list = list.push(
-            container(
-                text("! Apple Photos Libraries (*.photoslibrary) are excluded by default and protected from deletion. Manage Photos Library duplicates inside Photos.app.")
-                    .size(12)
-                    .color(palette::RISK_REVIEW),
-            )
-            .padding(10)
-            .width(Length::Fill)
-            .style(banner_warn_style),
-        );
+        let mut list = column![].spacing(10).padding(SCROLL_CONTENT_PAD);
+        // Show Apple Photos.app safety notice on macOS.
+        if !cfg!(target_os = "windows") {
+            list = list.push(
+                container(
+                    text("! Apple Photos Libraries (*.photoslibrary) are excluded by default and protected from deletion. Manage Photos Library duplicates inside Photos.app.")
+                        .size(12)
+                        .color(palette::RISK_REVIEW),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(banner_warn_style),
+            );
+        }
 
         if self.scanning {
             list = list.push(self.view_scanning_card(map_msg));
@@ -722,10 +737,15 @@ impl ClutterState {
         .align_y(Alignment::Center);
 
         if sel_count > 0 {
+            let clean_verb = if cfg!(target_os = "windows") {
+                "Recycle Selected"
+            } else {
+                "Trash Selected"
+            };
             bar = bar.push(
                 button(
                     text(format!(
-                        "Trash Selected ({sel_count} • {})",
+                        "{clean_verb} ({sel_count} • {})",
                         ByteSize::b(sel_bytes)
                     ))
                     .size(12),
@@ -736,7 +756,7 @@ impl ClutterState {
             );
         }
 
-        let mut list = column![].spacing(8);
+        let mut list = column![].spacing(8).padding(SCROLL_CONTENT_PAD);
         if self.scanning {
             list = list.push(self.view_scanning_card(map_msg));
         } else if let Some(rep) = &self.large_old {
